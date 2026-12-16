@@ -679,6 +679,8 @@ function renderControls(updateFields = true) {
   renderRow(updateFields);
   el('phase').value = grid.phase.toFixed(3);
   el('bpm').value = Number(grid.bpm.toFixed(5));
+  el('halfBpm').disabled = busy || grid.bpm / 2 < 20;
+  el('doubleBpm').disabled = busy || grid.bpm * 2 > 400;
   el('adjustment').value = grid.adjustment.toFixed(3);
   el('midiProgram').value = midiProgram;
   const locked = busy;
@@ -1133,7 +1135,7 @@ function edit(change, success = '修改已暂存，可立即叠听 MIDI。') {
   renderControls();
 }
 
-function changeGrid(next) {
+function changeGrid(next, keepCalibration = false) {
   const nextGrid = {...grid, ...next};
   if (!(nextGrid.bpm >= 20 && nextGrid.bpm <= 400 && nextGrid.phase >= 0 &&
         nextGrid.phase <= data.duration && Number.isFinite(nextGrid.adjustment))) {
@@ -1149,11 +1151,20 @@ function changeGrid(next) {
   history.push(capture());
   redoStack.length = 0;
   grid = nextGrid;
-  confirmed.clear();
-  calibrated = false;
+  if (!keepCalibration) {
+    confirmed.clear();
+    calibrated = false;
+  }
   position = clamp(t, 0, timelineEnd());
   renderControls();
   if (end) play(position,end);
+}
+
+function multiplyBpm(factor) {
+  if (busy || drag || marquee) return;
+  // 用当前网格的完整精度计算，避免从输入框读回舍入后的 BPM。
+  changeGrid({bpm: grid.bpm * factor}, true);
+  message(`当前为 ${grid.bpm.toFixed(2)} BPM，音符时间保持原位。可开启节拍器试听，点「保存校时」写入工程。`);
 }
 
 function quantizePhrase() {
@@ -1211,7 +1222,7 @@ async function saveOrExport(path, overall) {
       history = [];
       redoStack.length = 0;
       message(overall === true ? '整曲已校准，melody.mid 已更新。'
-        : result.midi_updated ? '已保存，melody.mid 的音色已更新。' : '校时已保存。');
+        : result.midi_updated ? '校时已保存，melody.mid 已更新。' : '校时已保存。');
     }
   } catch (error) { message(error.message); } finally { busy = false; renderControls(false); }
 }
@@ -1448,6 +1459,8 @@ function bind() {
   };
   canvas.onpointercancel = canvas.onlostpointercapture = cancelCanvasDrag;
   for (const id of ['bpm','phase','adjustment']) el(id).onchange = () => changeGrid({[id]:el(id).valueAsNumber});
+  el('halfBpm').onclick = () => multiplyBpm(.5);
+  el('doubleBpm').onclick = () => multiplyBpm(2);
   el('setPhase').onclick = () => changeGrid({phase:round(currentTime())});
   el('earlier').onclick = () => changeGrid({adjustment:round(grid.adjustment-.01)});
   el('later').onclick = () => changeGrid({adjustment:round(grid.adjustment+.01)});

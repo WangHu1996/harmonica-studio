@@ -127,15 +127,35 @@ def apply_structure(data, notes):
     validate_notes(data)
 
 
-def apply_grid(data, grid):
+def rescale_beats(data, old_beat, new_beat, old_phase):
+    """更换记谱拍长时保留音频秒数，已有的精确拍位按比例换算。"""
+    notes = data["notes"]
+    if data.get("rhythm_zero") is None or not all("beat_start" in n and "beats" in n for n in notes):
+        # 旧工程只有秒数。先固定原先试听的 MIDI 网格，防止换倍率后重新量化导致移音。
+        plan = standard_midi(data, 60 / old_beat, old_phase)
+        data["rhythm_zero"] = plan["origin"]
+        for note, event in zip(notes, plan["events"]):
+            note["beat_start"] = event["grid"] / MIDI_SUBDIVISION
+            note["beats"] = event["beats"]
+    factor = old_beat / new_beat
+    for note in notes:
+        note["beat_start"] *= factor
+        note["beats"] *= factor
+    data["timing_edited"] = True
+
+
+def apply_grid(data, grid, previous_grid=None):
     bpm, phase, adjustment = (grid[key] for key in ("bpm", "phase", "adjustment"))
     if not all(type(v) in (float, int) and math.isfinite(v) for v in (bpm, phase, adjustment)):
         raise ValueError("BPM、拍点和音轨微调必须是有限数值。")
     if not 20 <= bpm <= 400 or not 0 <= phase <= data["duration"] or abs(adjustment) > data["duration"]:
         raise ValueError("检查 BPM（20–400）、参考拍和音轨微调范围。")
     beat = data.get("beat_seconds", .5)
-    data.update(beat_seconds=beat if bpm == 60/beat else 60/bpm,
-                beat_phase=phase, review_sync_seconds=adjustment)
+    new_beat = beat if bpm == 60/beat else 60/bpm
+    if new_beat != beat:
+        old_phase = previous_grid["phase"] if previous_grid else data.get("beat_phase", 0.)
+        rescale_beats(data, beat, new_beat, old_phase)
+    data.update(beat_seconds=new_beat, beat_phase=phase, review_sync_seconds=adjustment)
 
 
 def apply_calibration(data, request, previous_notes, grid_changed):
@@ -340,8 +360,11 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                             data.pop("midi_program", None)
                         else:
                             data["midi_program"] = program
-                    grid_changed = req["grid"] != project_grid(data)
-                    apply_grid(data, req["grid"])
+                    old_grid = project_grid(data)
+                    apply_grid(data, req["grid"], old_grid)
+                    bpm_changed = req["grid"]["bpm"] != old_grid["bpm"]
+                    # BPM 换算已经保留音符时间。参考拍或音轨偏移改变时才需重新校准。
+                    grid_changed = any(req["grid"][key] != old_grid[key] for key in ("phase", "adjustment"))
                     previous_notes = [n.copy() for n in data["notes"]]
                     if isinstance(req.get("notes"), list):
                         apply_structure(data, req["notes"])
@@ -356,7 +379,8 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                     if original_override:
                         data["original"] = str(original)
                     backup_project(doc, int(req.get("backupCount") or 20))
-                    midi_updated = req.get("calibrated") is True or (data["calibrated"] and program != saved_program)
+                    midi_updated = req.get("calibrated") is True or (
+                        data["calibrated"] and (bpm_changed or program != saved_program))
                     if midi_updated:
                         save_midi_project(doc, data)
                     else:

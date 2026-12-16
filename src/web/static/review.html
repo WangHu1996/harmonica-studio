@@ -69,7 +69,7 @@ fieldset{border:0;margin:0;padding:0;min-width:0}button[hidden],label[hidden]{di
     <label>音轨 <select id="track"><option value="original">原曲</option><option value="backing">伴奏</option><option value="off">仅 MIDI</option></select></label>
     <label><input id="synth" type="checkbox" checked> 叠听 MIDI</label><label><input id="click" type="checkbox"> 节拍器</label>
     <label>MIDI 音色 <select id="midiProgram"></select></label>
-    <label>速度 <select id="speed"><option>1</option><option>0.75</option><option>0.5</option></select> 倍</label>
+    <label>播放速度 <select id="speed"><option>1</option><option>0.75</option><option>0.5</option></select> 倍</label>
     <label><input id="follow" type="checkbox" checked> 随动</label>
   </div>
   <div class="mixer muted" role="group" aria-label="独立音量">
@@ -135,7 +135,11 @@ fieldset{border:0;margin:0;padding:0;min-width:0}button[hidden],label[hidden]{di
 </section>
 <section aria-label="节拍与对齐">
   <h2>节拍网格</h2>
-  <div class="bar"><label>速度 <input id="bpm" type="number" min="20" max="400" step=".01"> BPM</label>
+  <div class="bar"><label>速度 <input id="bpm" type="number" min="20" max="400" step="any"> BPM</label>
+  <button type="button" id="halfBpm">减半 ×0.5</button>
+  <button type="button" id="doubleBpm">加倍 ×2</button>
+  <span class="muted">换算谱面拍数，保持原曲速度和音符时间。</span></div>
+  <div class="bar">
   <label>参考拍（秒） <input id="phase" type="number" min="0" step=".001"></label><button id="setPhase">把播放位置设为拍点</button></div>
   <div class="bar"><label>校时吸附 <select id="snap"><option value="4">每拍四格 · 十六分音</option><option value="2">每拍两格 · 八分音</option><option value="3">每拍三格 · 三连音</option><option value="1">整拍</option><option value="8">每拍八格 · 三十二分音</option><option value="0">自由时间</option></select></label>
   <button id="quantize">本句起止吸附</button></div>

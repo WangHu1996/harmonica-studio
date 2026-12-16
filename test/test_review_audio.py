@@ -17,6 +17,43 @@ from exports.midi import DEFAULT_MIDI_PROGRAM, MIDI_LENGTHS, PPQ, midi_bytes, st
 
 
 class ReviewAudioTests(unittest.TestCase):
+    def test_bpm_multiplier_preserves_timing_and_calibration(self):
+        from web.review import apply_grid, apply_structure
+
+        notes = [
+            dict(start=.5994, end=1.3054, pitch=57, label="(6)", phrase=1, beat_start=1.5, beats=2.),
+            dict(start=1.3054, end=2.3644, pitch=64, label="3", phrase=1, beat_start=3.5, beats=3.),
+        ]
+        data = dict(notes=[n.copy() for n in notes], beat_seconds=.353, beat_phase=.069907,
+                    rhythm_zero=.0699, duration=3., calibrated=True, calibrated_phrases=[1])
+        grid = dict(bpm=60/.353, phase=.069907, adjustment=0.)
+        original = standard_midi(data, grid["bpm"], grid["phase"])["events"]
+        apply_grid(data, dict(grid, bpm=grid["bpm"]/2))
+        # 同时修改记法时，前端将提交包含旧拍位的完整音符表。
+        apply_structure(data, notes)
+        self.assertEqual([n["beat_start"] for n in data["notes"]], [.75, 1.75])
+        self.assertEqual([n["beats"] for n in data["notes"]], [1., 1.5])
+        self.assertTrue(data["calibrated"])
+        self.assertEqual(data["calibrated_phrases"], [1])
+        events = standard_midi(data, grid["bpm"]/2, grid["phase"])["events"]
+        for before, after in zip(original, events):
+            self.assertEqual((before["start"], before["end"]), (after["start"], after["end"]))
+        apply_grid(data, grid)
+        self.assertEqual(data["notes"], notes)
+
+    def test_bpm_multiplier_preserves_legacy_midi_grid(self):
+        from web.review import apply_grid
+
+        data = dict(duration=4., beat_seconds=.4, beat_phase=.17, notes=[
+            dict(start=.42, end=.69, pitch=60, phrase=1),
+            dict(start=.87, end=1.26, pitch=62, phrase=1)])
+        original = standard_midi(data, 150, .17)["events"]
+        apply_grid(data, dict(bpm=75, phase=.17, adjustment=0.))
+        events = standard_midi(data, 75, .17)["events"]
+        for before, after in zip(original, events):
+            self.assertAlmostEqual(before["start"], after["start"])
+            self.assertAlmostEqual(before["end"], after["end"])
+
     @unittest.skipUnless(sys.platform == "win32", "Windows 控制台行为")
     def test_preview_audio_uses_ffmpeg_without_console(self):
         pcm = np.sin(2 * np.pi * 440 * np.arange(RATE) / RATE).astype("<f4").tobytes()
