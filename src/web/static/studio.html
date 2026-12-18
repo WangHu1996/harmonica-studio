@@ -13,7 +13,7 @@
     <h1>口琴动态谱</h1>
     <nav class="page-nav" aria-label="工作区">
       <a id="projectTab" href="/">工程</a>
-      <a id="reviewTab" aria-disabled="true">校准 MIDI</a>
+      <a id="reviewTab" aria-disabled="true">旋律编辑</a>
       <a id="practiceTab" aria-disabled="true">乐句练习</a>
       <a id="exportTab" href="/export">导出</a>
     </nav>
@@ -37,7 +37,7 @@
           <label for="title">歌名</label>
           <div class="path"><input id="title"></div>
           <label for="score">简谱 TXT</label>
-          <div class="path"><input id="score" spellcheck="false"><button data-browse="score">选择…</button></div>
+          <div class="path"><input id="score" placeholder="没有简谱时可留空，选择下方「无谱扒谱」" spellcheck="false"><button data-browse="score">选择…</button></div>
           <label for="original">原曲</label>
           <div class="path"><input id="original" spellcheck="false"><button data-browse="original">选择…</button></div>
           <label for="backing">伴奏</label>
@@ -58,6 +58,7 @@
         </div>
         <div class="actions">
           <button class="strong" data-job="midi" disabled>生成 MIDI</button>
+          <button id="transcribe" disabled>无谱扒谱</button>
           <button data-job="csv" disabled>导出 CSV</button>
         </div>
       </section>

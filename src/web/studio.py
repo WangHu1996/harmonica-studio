@@ -171,6 +171,7 @@ class Studio:
         self.settings = DEFAULT_SETTINGS.copy()
         self.session = secrets.token_urlsafe(12)
         self.editor = None
+        self.transcription = None
         self.job = None
         self.closing = False
         self.logs = deque(maxlen=120)
@@ -191,6 +192,11 @@ class Studio:
     def files(self):
         out = self.out()
         files = {f"out/{p.name}": p for p in artifact_paths(out) if p.resolve().parent == out} if out else {}
+        if out:
+            for name in ("整曲干音.wav", "整曲混音.wav"):
+                path = out / "recordings" / name
+                if path.is_file() and path.resolve() == path:
+                    files[f"recordings/{name}"] = path
         listed = {p.resolve() for p in files.values()}
         for key in ASSET_FIELDS:
             asset = self.asset(key)
@@ -209,6 +215,8 @@ class Studio:
 
     def prepare_shutdown(self):
         self.idle()
+        if self.editor:
+            self.editor.close_recording()
         self.closing = True
 
     def select(self, folder):
@@ -227,10 +235,23 @@ class Studio:
         elif folder:
             updated["out"] = str(project.output_dir(folder.resolve(), ""))
         if (updated["folder"], updated["out"]) != (self.fields["folder"], self.fields["out"]):
+            if self.editor:
+                self.editor.close_recording()
             self.session = secrets.token_urlsafe(12)
             self.editor = None
             self.job = None
+        if updated != self.fields:
+            self.transcription = None
         self.fields = updated
+
+    def transcribe(self, req):
+        from .transcribe import Transcription
+        self.idle()
+        if req.get("project_id") != self.session:
+            raise ValueError("工程已切换，请返回工程页。")
+        if self.transcription is None:
+            self.transcription = Transcription(self)
+        return self.transcription.request(self, req)
 
     def snapshot(self):
         out = self.out()
@@ -415,6 +436,8 @@ def serve(initial="", no_browser=False, *, desktop=False):
         ("/", "studio.html", "text/html; charset=utf-8"),
         ("/studio.js", "studio.js", "text/javascript; charset=utf-8"),
         ("/studio.css", "studio.css", "text/css; charset=utf-8"),
+        ("/transcribe", "transcribe.html", "text/html; charset=utf-8"),
+        ("/transcribe.js", "transcribe.js", "text/javascript; charset=utf-8"),
         ("/web-ui.css", "web-ui.css", "text/css; charset=utf-8"),
     )}
     static["/export"] = static["/"]
@@ -464,9 +487,16 @@ def serve(initial="", no_browser=False, *, desktop=False):
                 if self.headers.get("X-Studio-Key") != studio.token:
                     return self.send_error(403)
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 65536:
+                limit = 1048576 if self.path == "/studio/transcribe" else 65536
+                if not 0 < size <= limit:
                     raise ValueError("请求大小无效。")
                 data = json.loads(self.rfile.read(size))
+                if self.path == "/studio/transcribe":
+                    with studio.lock:
+                        result = studio.transcribe(data)
+                    if isinstance(result, bytes):
+                        return self.reply(200, "audio/wav", result)
+                    return self.send_json(200, result)
                 if self.path == "/studio/browse":
                     return self.send_json(200, browse(data["kind"], path_text(data.get("directory", ""))))
                 if self.path == "/studio/pick":
@@ -519,7 +549,8 @@ def serve(initial="", no_browser=False, *, desktop=False):
                         return self.send_error(404)
                     state = studio.snapshot()
                 return self.send_json(200, state)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
+                    subprocess.CalledProcessError, OverflowError, ImportError) as exc:
                 return self.send_json(400, {"error": str(exc)})
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:

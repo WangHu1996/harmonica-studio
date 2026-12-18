@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>口琴谱校准</title>
+<title>旋律编辑</title>
 <link rel="stylesheet" href="web-ui.css">
 <style>
 body{max-width:1120px;margin:auto;padding:30px 22px 65px}
@@ -56,8 +56,8 @@ input[type=number]{width:6.4em}input[type=range]{padding:0}input[type=checkbox]{
 fieldset{border:0;margin:0;padding:0;min-width:0}button[hidden],label[hidden]{display:none}
 @media(max-width:650px){.mixer{grid-template-columns:repeat(2,minmax(0,1fr))}body{padding:18px 12px}}
 </style>
-<header><div><h1>口琴谱校准</h1><div id="meta" class="muted">正在读取音轨…</div></div>
-  <nav class="page-nav" aria-label="工作区"><a href="/" data-studio hidden>工程</a><a aria-current="page" href="./">校准 MIDI</a><a id="practiceTab" aria-disabled="true">乐句练习</a><a href="/export" data-studio hidden>导出</a></nav></header>
+<header><div><h1>旋律编辑</h1><div id="meta" class="muted">正在读取音轨…</div></div>
+  <nav class="page-nav" aria-label="工作区"><a href="/" data-studio hidden>工程</a><a aria-current="page" href="./">旋律编辑</a><a id="practiceTab" aria-disabled="true">乐句练习</a><a href="/export" data-studio hidden>导出</a></nav></header>
 <div class="bar"><label>自动保存 <input id="autoSave" type="number" min="0" max="120" value="10" style="width:4em"> 分钟</label><label>保留备份 <input id="backupCount" type="number" min="1" max="200" value="20" style="width:4em"> 份</label><span class="muted">0 分钟 = 关闭自动保存</span></div>
   <fieldset id="workspace" disabled>
 <section aria-label="整曲校准">

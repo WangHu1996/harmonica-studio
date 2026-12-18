@@ -67,10 +67,27 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
 .note-strip{position:relative;display:flex;gap:5px;overflow-x:auto;padding:5px 0}
 .note-strip button{flex:none;min-width:38px;padding:.32em .5em;font-weight:650}
 #comparison[data-seekable=true]{cursor:crosshair;touch-action:pan-y}
+.record-panel{margin-top:12px;background:#f4f8f7;border:1px solid #d3e1df;border-radius:8px;padding:10px 12px}
+.record-panel summary{cursor:pointer;font-weight:650}
+.record-panel .bar+.bar,.record-panel details,.record-panel details .bar{margin-top:9px}
+.record-panel select{max-width:min(340px,75vw)}
+.record-panel input[type=number]{width:6em;padding:.42em;border:1px solid #b7c5c7;border-radius:5px}
+#rangeTrack .phrase[data-take=pending]{background:#ffefd0;border-color:#ddb569}
+#rangeTrack .phrase[data-take=confirmed]{background:#b5e5cd;border-color:#6db792;color:#14523c}
+#rangeTrack .phrase[data-take][aria-pressed=true]{box-shadow:inset 0 0 0 2px #244f63}
+#rangeTrack .phrase[data-take][aria-pressed=false]{opacity:.7}
+#rangeTrack .phrase[data-take=empty]{background:#e6edee;color:#445d66}
+#nativeBegin{background:#8e383d;color:white;border-color:#8e383d}
+#mixSliders{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px 22px;margin:14px 0}
+#mixSliders label{display:grid;grid-template-columns:5em 1fr 5em;gap:6px;align-items:center}
+#mixSliders input{width:100%;min-width:0}
+#mixSliders output{text-align:right;font-variant-numeric:tabular-nums}
+#mixSeek{flex:1;min-width:110px}
+#recordStatus,#mixStatus{overflow-wrap:anywhere}
 @media(max-width:600px){body{padding:16px 10px 32px}section{padding:10px}#fallingNotes{height:286px}}
 </style>
 <header><div><h1>乐句练习</h1><div id="songTitle" class="muted"></div></div>
-  <nav class="page-nav" aria-label="工作区"><a href="/" data-studio hidden>工程</a><a id="reviewTab" href="./">校准 MIDI</a><a aria-current="page" href="practice">乐句练习</a><a href="/export" data-studio hidden>导出</a></nav></header>
+  <nav class="page-nav" aria-label="工作区"><a href="/" data-studio hidden>工程</a><a id="reviewTab" href="./">旋律编辑</a><a aria-current="page" href="practice">乐句练习</a><a href="/export" data-studio hidden>导出</a></nav></header>
 <section aria-label="乐句练习">
   <div class="bar">
     <label>练习方式 <select id="inputMode"><option value="keyboard">六键键盘</option><option value="mic">口琴录音</option></select></label>
@@ -100,7 +117,35 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
     </div>
   </div>
   <p class="muted help" id="keyHelp">左手 D F G，右手 H J K。同音连打时每个音都要松开再按。短块点按，长块在白色尾端到线时松开。</p>
-  <p class="muted help" id="micHelp" hidden>戴耳机，允许麦克风访问。三拍倒数后，简谱到金线时吹奏。下方绿色表示音准匹配，橙色表示偏差。录音仅在本页保留最近一次。</p>
+  <p class="muted help" id="micHelp" hidden>建议戴耳机。练习录音倒数三拍，原速练习可另存为版本。正式录音使用原生声卡，倒数四拍，自动保存完整乐句。</p>
+  <div class="record-panel" id="recorder" hidden>
+    <div class="bar">
+      <button id="nativeBegin">正式录音</button><button id="nativeStop" disabled>停止录制</button>
+      <span id="recordProgress"></span><span class="muted">灰色未录 · 黄色待选 · 绿色已确认</span>
+    </div>
+    <details id="hardware"><summary>声卡与延迟校准</summary>
+      <div class="bar"><label>输入 <select id="recInput"></select></label>
+        <label>通道 <select id="recChannel"></select></label><button id="recRefresh">刷新设备</button></div>
+      <div class="bar"><label>输出 <select id="recOutput"></select></label>
+        <label>采样率 <select id="recRate"><option>48000</option><option>44100</option></select> Hz</label>
+        <label>缓冲 <select id="recBlock"><option>128</option><option>256</option><option selected>512</option><option>1024</option></select> 帧</label></div>
+      <div class="bar"><label>延迟补偿 <input id="recDelay" type="number" min="-500" max="500" step="0.1" value="0"> ms</label>
+        <button id="measureDelay">播放扫频并测延迟</button></div>
+      <p class="muted">测量时将麦克风靠近扬声器或耳机，回录三次短扫频。正值将录音提前。正式录音用原速，保存为 32 位浮点 WAV。</p>
+    </details>
+    <div class="bar">
+      <label>录音版本 <select id="takeList"></select></label><button id="takePlay">试听版本</button>
+      <button id="takeChoose" class="strong">确认采用</button><button id="takeClear">取消确认</button>
+      <button id="takeDelete">删除版本</button><button id="takeRefresh">刷新版本</button>
+    </div>
+    <div class="bar">
+      <label>版本补偿 <input id="takeDelay" type="number" min="-500" max="500" step="0.1" value="0"> ms</label>
+      <button id="takeAdjust">应用补偿</button>
+      <label>起始句拼接点 <input id="takeShift" type="number" min="-500" max="500" step="1" value="0"> ms</label>
+      <button id="takeCut">调整拼接</button>
+    </div>
+    <p id="recordStatus" role="status" class="muted"></p>
+  </div>
   <div class="game">
     <div id="micHud" hidden>
       <label>麦克风 <meter id="micLevel" min="0" max="1" value="0"></meter></label>
@@ -126,7 +171,7 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
 </section>
 <section id="results" aria-labelledby="resultsTitle" hidden>
   <div class="bar result-heading"><h2 id="resultsTitle">本次练习</h2>
-    <div class="bar"><button id="replayAll" hidden>从头回放</button><button id="replay" disabled>回放我的演奏</button></div>
+    <div class="bar"><button id="savePractice" hidden>保存为录音版本</button><button id="replayAll" hidden>从头回放</button><button id="replay" disabled>回放我的演奏</button></div>
   </div>
   <div id="recordingTimeline" hidden>
     <div class="bar replay-tools"><span class="muted">点击乐句或单音回听，拖动进度条定位</span>
@@ -150,8 +195,17 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
   <canvas id="comparison" role="img" aria-label="基准和我的演奏时间对照"></canvas>
   <ul id="suggestions" class="results-list"></ul>
 </section>
+<section id="mixPanel" hidden>
+  <div class="bar result-heading"><h2>整曲拼接与混音</h2><span class="muted">未确认的乐句留白</span></div>
+  <div id="mixSliders"></div>
+  <div class="bar"><button id="mixPlay" class="strong">试听混音</button><button id="mixPhrase">从所选句试听</button>
+    <input id="mixSeek" type="range" min="0" max="1" step=".01" value="0" aria-label="混音播放位置"><output id="mixClock"></output></div>
+  <div class="bar"><button id="mixSave">保存混音设置</button><button id="dryExport">导出干音 WAV</button><button id="mixExport">导出混音 WAV</button></div>
+  <p class="muted" id="mixStatus" role="status"></p>
+</section>
 <script src="midi-sample.js" defer></script>
 <script src="microphone.js" defer></script>
 <script src="practice-timeline.js" defer></script>
+<script src="recording.js" defer></script>
 <script src="practice.js" defer></script>
 </html>

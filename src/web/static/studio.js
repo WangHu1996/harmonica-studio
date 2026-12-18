@@ -149,6 +149,7 @@ function render() {
     if (name === 'midi') button.textContent = !changedOut && (midi || ready) ? '重新生成 MIDI' : '生成 MIDI';
   }
   el('showOut').disabled = busy || changedOut || !out_exists;
+  el('transcribe').disabled = busy || !folder_exists;
   el('quit').disabled = busy;
   el('task').hidden = !job;
   if (job) {
@@ -227,6 +228,12 @@ async function saveAsset(kind) {
   for (const key of Object.keys(fields)) el(key).value = state.fields[key];
   if (kind === 'background') displayedBackground = state.fields.background;
 }
+
+el('transcribe').onclick = () => perform(async () => {
+  await saveConfig();
+  if (!state.fields.original) throw Error('请先选择原曲。');
+  location.assign('/transcribe');
+});
 
 async function generateMidi() {
   // 先应用输入并读取目标目录的实际状态，手动改过输出目录时也能正确提示。

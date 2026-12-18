@@ -1,0 +1,180 @@
+import hashlib
+import io
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import soundfile as sf
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from audio.native_capture import NativeCapture, calibration_track, estimate_delay, guide_track
+from audio.recording import RATE, assemble, mixdown, settings
+from core.workflow import project_lock, write_project
+from web.recordings import RecordingProject, device_preferences
+from web.review import practice_score
+
+
+class RecordingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.doc = self.root / "notes.json"
+        self.data = dict(duration=3., beat_seconds=.5, beat_phase=0., rhythm_zero=0.,
+                         calibrated=True, calibrated_phrases=[3, 7, 8], notes=[
+                             dict(phrase=phrase, start=.5+i*.5, end=1.+i*.5, pitch=69,
+                                  label="6", beat_start=i+1, beats=1.)
+                             for i, phrase in enumerate([3, 7, 8])])
+        write_project(self.doc, self.data)
+        self.revision = hashlib.sha256(self.doc.read_bytes()).hexdigest()
+        self.project = RecordingProject(self.doc, self.root / "backing.wav", practice_score)
+
+    def request(self, action, samples=None, **fields):
+        return self.project.request(dict(action=action, revision=self.revision, **fields),
+                                    samples.tobytes() if samples is not None else None)
+
+    def test_native_channel_and_last_short_block(self):
+        import sounddevice as sd
+        guide = np.ones((6, 2), dtype="float32") * .1
+        device = dict(hostapi=0, max_input_channels=2, max_output_channels=2)
+        config = dict(input=0, output=1, channel=2, rate=RATE, block=128)
+        with patch.object(sd, "query_devices", return_value=device), \
+                patch.object(sd, "query_hostapis", return_value=dict(name="test")), \
+                patch.object(sd, "Stream") as stream:
+            cap = NativeCapture(config, guide, 0)
+            callback = stream.call_args.kwargs["callback"]
+            block = np.zeros((4, 2), dtype="float32")
+            block[:, 1] = .3
+            output = np.empty_like(block)
+            status = SimpleNamespace(input_overflow=True, output_underflow=False)
+            callback(block, output, 4, None, status)
+            status.input_overflow = False
+            block[2:, 1] = 1
+            with self.assertRaises(sd.CallbackStop):
+                callback(block, output, 4, None, status)
+            np.testing.assert_allclose(cap.audio, .3)
+            np.testing.assert_allclose(output[:2], .1)
+            np.testing.assert_allclose(output[2:], 0)
+            self.assertEqual((cap.position, cap.overruns), (6, 1))
+            self.assertAlmostEqual(cap.peak, .3)
+            cap.close()
+            stream.return_value.close.assert_called_once()
+
+    def test_early_finish_retries_busy_project_and_keeps_complete_phrase(self):
+        cap = SimpleNamespace(rate=RATE, zero=0, position=int(.7*RATE), error=None,
+                              audio=np.zeros(RATE, dtype="float32"), overruns=0, close=lambda: None)
+        self.project.active = dict(session="abc", capture=cap, measuring=False, delay=0, spans=[
+            dict(id=3, start=.5, end=1.), dict(id=7, start=1., end=1.5)])
+        with patch("web.recordings.project_lock", side_effect=[BlockingIOError(), project_lock(self.root)]):
+            result = self.request("finish", session="abc")
+        self.assertEqual([s["id"] for s in result["state"]["takes"][0]["spans"]], [3])
+        self.assertIsNone(self.project.active)
+
+    def test_take_selection_reopen_and_export(self):
+        first = self.request("upload", np.full(RATE*2, .2, dtype="float32"), rate=RATE)
+        second = self.request("upload", np.full(22050, .5, dtype="float32"), rate=44100, first=2, last=2)
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            self.request("choose", take=first["added"], generation=1)
+        self.request("choose", take=first["added"], generation=2)
+        self.request("choose", take=second["added"], generation=3, first=2, last=2)
+        self.project = RecordingProject(self.doc, self.root / "backing.wav", practice_score)
+        manifest = self.request("state")["state"]
+        self.assertEqual(len(manifest["takes"]), 2)
+        self.assertEqual(manifest["choices"]["7"]["take"], second["added"])
+        with self.assertRaisesRegex(ValueError, "已被采用"):
+            self.request("delete", take=first["added"], generation=4)
+        result = self.request("dry", generation=4)
+        dry, rate = sf.read(result["path"])
+        self.assertEqual((len(dry), rate), (3*RATE, RATE))
+        self.assertEqual(sf.info(result["path"]).subtype, "FLOAT")
+        np.testing.assert_allclose(dry[[int(t*rate) for t in (.75, 1.25, 1.75)]], [.2, .5, .2], atol=.002)
+        self.assertLess(np.max(np.abs(np.diff(dry))), .01)
+        self.assertEqual(len(result["cuts"]), 2)
+        with patch("web.recordings.stereo", return_value=np.zeros((3*RATE, 2), dtype="float32")):
+            mixed = self.request("mix", generation=4)
+        info = sf.info(mixed["path"])
+        self.assertEqual((info.channels, info.samplerate, info.subtype), (2, RATE, "PCM_24"))
+        self.assertEqual(self.revision, hashlib.sha256(self.doc.read_bytes()).hexdigest())
+        self.request("clear", generation=4, first=2, last=2)
+        self.request("delete", take=second["added"], generation=5)
+        self.assertFalse(self.project.take_path(second["added"]).exists())
+        self.assertTrue(self.project.take_path(first["added"]).exists())
+
+    def test_partial_take_and_non_destructive_delay(self):
+        pcm = np.zeros(RATE, dtype="float32")
+        pcm[int(.12*RATE)] = .5
+        result = self.request("upload", pcm, rate=RATE)
+        key = result["added"]
+        self.assertEqual(len(result["state"]["takes"][0]["spans"]), 2)
+        original = self.project.take_path(key).read_bytes()
+        self.request("adjust", generation=1, take=key, delay=80)
+        payload = self.request("play", take=key, first=1, last=1)
+        samples, _ = sf.read(io.BytesIO(payload))
+        self.assertEqual(np.argmax(samples), round(.04*RATE))
+        self.assertEqual(original, self.project.take_path(key).read_bytes())
+        with self.assertRaisesRegex(ValueError, "完整录制"):
+            self.request("choose", generation=2, take=key)
+        with self.assertRaisesRegex(ValueError, "首句"):
+            self.request("upload", pcm[:100], rate=RATE)
+        with self.assertRaisesRegex(ValueError, "无效"):
+            self.project.take_path("../notes.json")
+
+    def test_measurement_rejects_silence_and_matches_delayed_pulses(self):
+        for rate in (44100, 48000):
+            guide = calibration_track(rate)
+            captured = np.roll(guide[:, 0], round(rate*.071))
+            self.assertAlmostEqual(estimate_delay(guide, captured, rate), 71., delta=.02)
+            with self.assertRaisesRegex(ValueError, "回录信号"):
+                estimate_delay(guide, np.zeros_like(captured), rate)
+            audio, zero = guide_track(None, .5, 1., .5, rate, .65)
+            self.assertEqual(zero, 2*rate)
+            self.assertTrue(np.all(audio[zero:] == 0))
+
+    def test_guide_seek_keeps_phrase_on_first_beat(self):
+        path = self.root / "backing.wav"
+        audio = np.zeros(6*RATE, dtype="float32")
+        audio[4*RATE] = .8
+        sf.write(path, audio, RATE)
+        for rate in (44100, 48000):
+            guide, zero = guide_track(path, 4., 5., .5, rate, 1.)
+            self.assertEqual(int(np.argmax(guide[:, 0])), zero)
+
+    def test_splice_preserves_same_take_and_leaves_unselected_gap(self):
+        spans = [dict(id=i, start=i, end=i+1) for i in range(3)]
+        source = np.full(3*RATE, .4, dtype="float32")
+        choices = {str(i): dict(take="A") for i in range(3)}
+        dry, cuts = assemble(len(source), spans, choices, lambda key: (source, 0), settings({}))
+        self.assertFalse(cuts)
+        np.testing.assert_array_equal(dry[RATE:RATE*2], source[RATE:RATE*2])
+        del choices["1"]
+        dry, _ = assemble(len(source), spans, choices, lambda key: (source, 0), settings({}))
+        self.assertEqual(dry[int(1.5*RATE)], 0.)
+
+    def test_mix_stereo_reverb_and_overload(self):
+        dry = np.zeros(RATE, dtype="float32")
+        dry[0] = .9
+        backing = np.zeros((RATE, 2), dtype="float32")
+        backing[:, 1] = .2
+        out, scale = mixdown(dry, backing, settings(dict(wet=0, backing=0)))
+        self.assertLess(scale, 1.)
+        self.assertLessEqual(float(abs(out).max()), .99001)
+        self.assertTrue(np.all(out[1:, 0] == 0))
+        wet, _ = mixdown(dry, backing, settings(dict(wet=25, backing=-60, predelay=40)))
+        self.assertGreater(np.std(wet[RATE//10:]), 0.)
+        self.assertLess(abs(wet[1:RATE//30]).max(), 1e-6)
+
+    def test_device_profiles_are_separate(self):
+        config = dict(input=1, output=2, rate=48000, block=256, channel=1, api="WASAPI",
+                      name="Mic", outputName="Headphones")
+        with patch("web.recordings.DEVICE_FILE", self.root / "devices.json"):
+            device_preferences(config, 45)
+            device_preferences(dict(config, block=512), 57)
+            profiles = device_preferences()
+            self.assertEqual(sorted(profiles["delays"].values()), [45, 57])
+            self.assertEqual(profiles["selected"]["block"], 512)
+

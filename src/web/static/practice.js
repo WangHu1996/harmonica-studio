@@ -135,7 +135,8 @@ function judgeTail(run, held, grade, detail) {
 }
 
 function controls() {
-  const locked = loading || !!game, ready = !!chart;
+  const locked = loading || !!game || recorderBusy || !!mixPlayer, ready = !!chart;
+  refreshRecordingControls(locked);
   el('micOctave').disabled = locked || !ready;
   for (const id of ['begin', 'reference', 'speed', 'phrase', 'lastPhrase', 'midiProgram','inputMode']) el(id).disabled = locked || !ready;
   el('backing').disabled = locked || !ready || !score.has_backing;
@@ -181,6 +182,7 @@ function chooseRange(wantedEnd = el('lastPhrase').value) {
     el('reviewTab').href = './';
   }
   clearJudgements();
+  updateVersions();
   renderLiveScore();
   renderResult();
   draw();
@@ -209,6 +211,8 @@ async function loadScore() {
       el('backingVolume').value = fresh.backing_level;
     }
     score = fresh;
+    album = null;
+    backingBuffers.clear();
     updateBackingVolume();
     el('songTitle').textContent = score.title;
     updateMode();
@@ -222,6 +226,7 @@ async function loadScore() {
     const singleLink = score.phrases.some(item => String(item.id) === wanted);
     if (singleLink) el('phrase').value = wanted;
     chooseRange(singleLink ? selection.get('end') : String(score.phrases.at(-1)?.id));
+    if (micMode() && chart) await refreshAlbum();
   }
   if (!chart) throw Error('这个工程没有可练习的简谱音符。');
 }
@@ -238,6 +243,10 @@ async function bank(program) {
 }
 
 async function loadBacking(speed) {
+  if (micMode() && speed===1 && attempt()?.saved) {
+    await ensureStudioAudio();
+    return studioBacking();
+  }
   const path = micMode() && speed !== 1 ? 'soundtrack-'+speed*100 : 'soundtrack';
   if (!backingBuffers.has(path)) {
     const pending = fetch(path).then(async response => {
@@ -281,7 +290,7 @@ function clickAt(time, strong) {
 }
 
 async function start(mode, from, until) {
-  if (game || loading || !chart) return;
+  if (game || loading || !chart || recorderBusy || mixPlayer) return;
   loading = true;
   controls();
   status('正在准备音频…');
@@ -477,6 +486,7 @@ function surface(element) {
 }
 
 function draw() {
+  if (nativeSession) return;
   const {paint, width, height} = surface(canvas);
   if (micMode()) {
     const frames = game?.capture?.frames ?? (game?.mode === 'reference' ? [] : attempt()?.frames ?? []);
@@ -669,11 +679,13 @@ el('micOctave').onchange = () => {
 el('inputMode').onchange = () => {
   updateMode();
   chooseRange();
+  if (micMode() && !album) studioAction(openRecorder);
   status(micMode() ? '点击「开始录音练习」连接麦克风。' : '跟着落块按键。');
 };
 el('begin').onclick = () => start(micMode() ? 'record' : 'practice');
 el('reference').onclick = () => start('reference');
 bindTimelines();
+bindRecorder();
 el('lastTakeRange').onclick = () => {
   el('phrase').value = recording.first;
   chooseRange(String(recording.last));

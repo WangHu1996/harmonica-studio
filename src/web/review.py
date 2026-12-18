@@ -258,10 +258,13 @@ def practice_score(data):
 
 
 def build_handler(project, original_override=None, *, studio=False, folder=None):
+    from .recordings import RecordingProject
+
     doc = (project / "notes.json" if project.is_dir() else project).resolve()
     initial = read_project(doc)
     media = project_media(doc, initial, folder)
     target = media.get("backing")
+    recordings = RecordingProject(doc, target, practice_score)
     original = original_override.resolve() if original_override else media.get("original")
     # 保存需要本次会话的 token，以及页面读入工程时的文件版本。
     token = secrets.token_urlsafe(24)
@@ -319,10 +322,14 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
             return {}
 
     class Handler(LocalHandler):
+        close_recording = staticmethod(recordings.cancel)
+
         # 根路径返回本地页面，/project 返回时间表与版本，/soundtrack 和可选的 /original 供试听。
         def do_GET(self):
             if not self.valid_host():
                 return self.send_error(403)
+            if self.path == "/recording.js":
+                return self.reply(200, "text/javascript; charset=utf-8", (STATIC_DIR / "recording.js").read_bytes())
             if self.path in static:
                 body, mime = static[self.path]
                 return self.reply(200, mime, body)
@@ -363,7 +370,8 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                             return self.send_json(409, {"error": "请先生成 MIDI 并确认整曲已校准。"})
                         phrases = practice_score(data)
                     program = data.get("midi_program", HARMONICA_SYNTH)
-                    return self.send_json(200, dict(phrases=phrases, beat=data.get("beat_seconds", .5),
+                    return self.send_json(200, dict(phrases=phrases, token=token, duration=data["duration"],
+                                                  beat=data.get("beat_seconds", .5),
                                                   hold_beats=PRACTICE_HOLD_BEATS,
                                                   midi_tones=tones, midi_program=program,
                                                   has_backing=bool(target and target.is_file()),
@@ -375,6 +383,28 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
             self.send_error(404)
 
         def do_POST(self):
+            if self.path == "/recordings":
+                if not self.valid_host() or self.headers.get("X-Review-Key") != token:
+                    return self.send_error(403)
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    upload = self.headers.get("X-Take")
+                    limit = int((initial["duration"]+4)*192000*4) if upload else 65536
+                    if not 0 < size <= limit:
+                        raise ValueError("录音请求长度无效")
+                    body = self.rfile.read(size)
+                    if len(body) != size:
+                        raise ValueError("录音数据传输不完整")
+                    request = json.loads(upload or body)
+                    if not isinstance(request, dict) or bool(upload) != (request.get("action") == "upload"):
+                        raise ValueError("录音请求格式无效")
+                    result = recordings.request(request, body if upload else None)
+                    if isinstance(result, bytes):
+                        return self.reply(200, "audio/wav", result)
+                    return self.send_json(200, result)
+                except (ValueError, KeyError, TypeError, OSError, RuntimeError, ImportError,
+                        subprocess.CalledProcessError, OverflowError) as exc:
+                    return self.send_json(400, {"error": str(exc)})
             if self.path not in ("/save", "/midi", "/midi-preview", "/mixer") or not self.valid_host() or self.headers.get("X-Review-Key") != token:
                 return self.send_error(403)
             try:
