@@ -136,7 +136,7 @@ function updateCalib() {
   for (const id of ['practiceTab', 'practicePhrase']) {
     const link = el(id);
     link.setAttribute('aria-disabled', String(!canPractice));
-    if (canPractice) link.href = `practice#phrase=${data.notes[ranges[row][0]].phrase}`;
+    if (canPractice) link.href = id === 'practiceTab' ? 'practice' : `practice#phrase=${data.notes[ranges[row][0]].phrase}`;
     else link.removeAttribute('href');
   }
 }

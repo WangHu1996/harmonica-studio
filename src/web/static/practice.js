@@ -4,8 +4,8 @@ const el = id => document.getElementById(id);
 const canvas = el('fallingNotes');
 const keys = [];
 const tones = new Map(), attempts = new Map();
-const keyLetters = 'SDFGHJKL';
-const keyColors = ['#ff929f', '#ffba75', '#ffe27d', '#b9df77', '#6fdcba', '#7ccfff', '#a7b3ff', '#e8a6f5'];
+const keyLetters = 'DFGHJK';
+const keyColors = ['#ff929f', '#ffba75', '#ffe27d', '#6fdcba', '#7ccfff', '#c3a6ff'];
 const timingGrades = ['Perfect', 'Good', 'Normal'];
 const headWindows = [35, 80, 150];
 const tailWindows = [90, 150, 220];
@@ -16,10 +16,43 @@ const judgementColors = {Perfect: '#ffe287', Good: '#9deacf', Normal: '#bfceff',
 const ranks = [[.98, 'SSS'], [.95, 'SS'], [.9, 'S'], [.8, 'A'], [.7, 'B'], [.6, 'C'], [0, 'D']];
 const scoreFormat = new Intl.NumberFormat('zh-CN');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-let score, chart, audio, output, backingGain, game, backingBuffer, loading = false;
+let score, chart, audio, output, backingGain, game, loading = false;
+const backingBuffers = new Map();
 
 function status(text) { el('status').textContent = text; }
-function attempt() { return attempts.get(chart?.key); }
+let recording = null;
+function micMode() { return el('inputMode').value === 'mic'; }
+function micOffset(notes,frames = []) {
+  const setting = el('micOctave').value;
+  if (setting !== 'auto') return Number(setting);
+  const shift = notes.length ? notes[0].pitch-notes[0].written_pitch : 0;
+  return choosePitchOffset(notes,frames,Math.abs(shift) === 12 ? shift : 0);
+}
+
+function scoreTake(take) {
+  const offset = micOffset(take.notes,take.frames);
+  take.micGrade = gradeRecording(take.notes,take.frames,take.speed,offset);
+}
+
+function attempt() {
+  if (micMode()) return recording?.key === chart?.key ? recording : null;
+  return attempts.get(chart?.key);
+}
+
+function updateMode() {
+  const mic = micMode();
+  for (const id of ['keys','keyHud','keyHelp','keyCounts']) el(id).hidden = mic;
+  el('micHelp').hidden = el('micHud').hidden = !mic;
+  el('octaveControl').hidden = !mic;
+  el('begin').textContent = mic ? '开始录音练习' : '开始练习';
+  el('replay').textContent = mic ? '回放录音' : '回放我的演奏';
+  canvas.setAttribute('aria-label', mic ? '横向口琴简谱与实际吹奏' : '落块练习区，从左到右为 D F G H J K');
+  el('timingRules').textContent = mic
+    ? '自动模式为整段选择一个吹奏八度。录音后可切换八度重新评分。满分 100，音准占 50%，允许偏差 65 音分。起音占 20%，前后 100 毫秒内满分，至 240 毫秒逐渐扣分。音长占 30%，吹足 70% 至 125% 即得满分。短暂换气可累计，少于 30% 的音按比例降低得分。'
+    : `PERFECT / GOOD / NORMAL 的误差上限，起音为 ${headWindows.join(' / ')} ms，收音为 ${tailWindows.join(' / ')} ms。` +
+      `句尾最后一个音和至少 ${score.hold_beats} 拍的音需要长按，起音占 ${headWeight}%，松键占 ${tailWeight}%。其他音点按，只判起音。` +
+      `漏按和多按会中断连击，每次多按扣一个音满分的 ${extraPenalty}%。`;
+}
 function clock(run, eventTime = performance.now()) {
   // 对准实际播放到的采样位置，供落块和按键共用。
   const stamp = audio.getOutputTimestamp?.();
@@ -103,10 +136,22 @@ function judgeTail(run, held, grade, detail) {
 
 function controls() {
   const locked = loading || !!game, ready = !!chart;
-  for (const id of ['begin', 'reference', 'speed', 'phrase', 'lastPhrase', 'midiProgram']) el(id).disabled = locked || !ready;
+  el('micOctave').disabled = locked || !ready;
+  for (const id of ['begin', 'reference', 'speed', 'phrase', 'lastPhrase', 'midiProgram','inputMode']) el(id).disabled = locked || !ready;
   el('backing').disabled = locked || !ready || !score.has_backing;
   el('backingVolume').disabled = !ready || !score.has_backing || !el('backing').checked;
-  el('replay').disabled = locked || !attempt()?.notes.length;
+  const replaying = micMode() && game?.mode === 'replay';
+  const canReplay = (!locked || replaying) && !!attempt()?.notes.length;
+  el('replay').disabled = !canReplay;
+  el('wholeSong').disabled = locked || !ready;
+  el('lastTakeRange').hidden = !micMode() || !recording || !!attempt();
+  el('lastTakeRange').disabled = locked;
+  for (const button of el('rangeTrack').children) button.disabled = locked || !ready;
+  if (micMode()) {
+    el('replay').textContent = replaying ? '暂停回放' : '回放录音';
+    el('replayAll').disabled = el('replaySeek').disabled = !canReplay;
+    for (const button of el('recordingTimeline').querySelectorAll('button')) button.disabled = !canReplay;
+  }
   el('stop').disabled = !game;
   keys.forEach(button => { button.disabled = game?.mode !== 'practice'; });
 }
@@ -121,11 +166,12 @@ function chooseRange(wantedEnd = el('lastPhrase').value) {
   if (range.length) {
     const {id, start} = range[0], last = range[range.length-1].id;
     // 各句起点都来自伴奏时间轴。以首句为零后保留后续乐句原有的间隔。
-    const notes = range.flatMap(phrase => {
+    const notes = range.flatMap((phrase,index) => {
       const offset = phrase.start-start;
-      return phrase.notes.map(note => ({...note, start:note.start+offset, end:note.end+offset}));
+      return phrase.notes.map(note => ({...note, phraseNumber:first+index+1, start:note.start+offset, end:note.end+offset}));
     });
     chart = {key:`${id}:${last}`, first:id, last, start, end:duration(notes), notes};
+    showRange(first,first+range.length-1);
     const hash = new URLSearchParams({phrase:id});
     el('reviewTab').href = './#'+hash;
     if (last !== id) hash.set('end', last);
@@ -146,6 +192,7 @@ async function loadScore() {
   const fresh = await response.json();
   if (!response.ok) {
     score = null;
+    recording = null;
     attempts.clear();
     el('phrase').replaceChildren();
     chooseRange();
@@ -153,6 +200,7 @@ async function loadScore() {
   }
   if (score?.revision !== fresh.revision) {
     attempts.clear();
+    recording = null;
     const selection = new URLSearchParams(location.hash.slice(1));
     const wanted = selection.get('phrase');
     const program = el('midiProgram').value;
@@ -163,17 +211,17 @@ async function loadScore() {
     score = fresh;
     updateBackingVolume();
     el('songTitle').textContent = score.title;
-    el('timingRules').textContent = `PERFECT / GOOD / NORMAL 的误差上限，起音为 ${headWindows.join(' / ')} ms，收音为 ${tailWindows.join(' / ')} ms。` +
-      `句尾最后一个音和至少 ${score.hold_beats} 拍的音需要长按，起音占 ${headWeight}%，松键占 ${tailWeight}%。其他音点按，只判起音。` +
-      `漏按和多按会中断连击，每次多按扣一个音满分的 ${extraPenalty}%。`;
+    updateMode();
     el('midiProgram').replaceChildren(...score.midi_tones.map(tone => new Option(tone.label, tone.program)));
     if (score.midi_tones.some(tone => String(tone.program) === program)) el('midiProgram').value = program;
     else if (score.midi_tones.some(tone => tone.program === score.midi_program)) el('midiProgram').value = score.midi_program;
     if (!score.has_backing) el('backing').checked = false;
     el('phrase').replaceChildren(...score.phrases.map(({id,notes}, index) =>
       new Option(`第 ${index+1} 句 · ${notes.length} 音`, String(id))));
-    if (score.phrases.some(item => String(item.id) === wanted)) el('phrase').value = wanted;
-    chooseRange(selection.get('end'));
+    buildRangeTrack();
+    const singleLink = score.phrases.some(item => String(item.id) === wanted);
+    if (singleLink) el('phrase').value = wanted;
+    chooseRange(singleLink ? selection.get('end') : String(score.phrases.at(-1)?.id));
   }
   if (!chart) throw Error('这个工程没有可练习的简谱音符。');
 }
@@ -189,26 +237,29 @@ async function bank(program) {
   return tones.get(program);
 }
 
-async function loadBacking() {
-  if (!backingBuffer) {
-    backingBuffer = fetch('soundtrack').then(async response => {
+async function loadBacking(speed) {
+  const path = micMode() && speed !== 1 ? 'soundtrack-'+speed*100 : 'soundtrack';
+  if (!backingBuffers.has(path)) {
+    const pending = fetch(path).then(async response => {
       if (!response.ok) throw Error('无法读取伴奏音轨。');
       return audio.decodeAudioData(await response.arrayBuffer());
-    }).catch(error => { backingBuffer = null; throw error; });
+    }).catch(error => { backingBuffers.delete(path); throw error; });
+    backingBuffers.set(path, pending);
   }
-  return backingBuffer;
+  return backingBuffers.get(path);
 }
 
 function startBacking(run, buffer) {
   // 伴奏使用校准工程中的绝对时间。乐句音符则以首音为零，两者共享同一个播放时钟。
-  const offset = Math.max(0, run.chart.start + Math.min(0, run.notes[0].start));
-  const end = Math.min(buffer.duration, run.chart.start + run.end);
+  const offset = Math.max(0, run.chart.start + (run.from ?? Math.min(0, run.notes[0].start)));
+  const stretch = micMode() ? run.speed : 1;
+  const end = Math.min(buffer.duration*stretch, run.chart.start + run.end);
   if (end <= offset) return;
   const track = audio.createBufferSource();
   track.buffer = buffer;
-  track.playbackRate.value = run.speed;
+  track.playbackRate.value = run.speed/stretch;
   track.connect(backingGain);
-  track.start(run.start + (offset-run.chart.start)/run.speed, offset, end-offset);
+  track.start(run.start + (offset-run.chart.start)/run.speed, offset/stretch, (end-offset)/stretch);
   run.nodes.push(track);
 }
 
@@ -229,11 +280,12 @@ function clickAt(time, strong) {
   return oscillator;
 }
 
-async function start(mode) {
+async function start(mode, from, until) {
   if (game || loading || !chart) return;
   loading = true;
   controls();
-  status('正在准备音色…');
+  status('正在准备音频…');
+  let microphone;
   try {
     if (!audio) {
       audio = new AudioContext();
@@ -250,34 +302,53 @@ async function start(mode) {
       return;
     }
     const tone = score.midi_tones.find(tone => tone.program === Number(el('midiProgram').value));
-    const [sample, backing] = await Promise.all([
-      tone.synth ? null : bank(tone.program), el('backing').checked ? loadBacking() : null
-    ]);
-    const notes = mode === 'replay' ? last.notes : chart.notes;
     const speed = mode === 'replay' ? last.speed : Number(el('speed').value);
-    const lead = mode === 'practice' ? 3*score.beat : Math.max(0, -notes[0].start);
-    const end = Math.max(chart.end, duration(notes));
-    game = {mode, chart, notes, speed, start:audio.currentTime+.08+lead/speed, sample, tone, end,
-            deadline:end+(mode === 'practice' ? .45 : .06)*speed,
+    const [sample, backing] = await Promise.all([
+      tone.synth || (micMode() && mode !== 'reference') ? null : bank(tone.program),
+      el('backing').checked ? loadBacking(speed) : null
+    ]);
+    if (mode === 'record') {
+      status('正在连接麦克风，请允许访问…');
+      microphone = await openMicrophone(audio);
+    }
+    const notes = mode === 'replay' ? last.notes : chart.notes;
+    const practicing = mode === 'practice' || mode === 'record';
+    const lead = practicing ? 3*score.beat : Math.max(0, -notes[0].start);
+    const end = mode === 'replay' && micMode() ? until ?? last.end : Math.max(chart.end, duration(notes));
+    const offset = micMode() ? last?.micGrade.offset ?? micOffset(notes) : 0;
+    game = {mode, chart, notes, speed, offset, from, start:audio.currentTime+.08+(lead-(from ?? 0))/speed, sample, tone, end,
+            deadline:end+(practicing ? .45 : .06)*speed,
             nodes:[], held:new Map(), recorded:[], frame:null};
     clearJudgements();
     if (backing) startBacking(game, backing);
-    if (mode === 'practice') {
-      game.grading = {heads: Array(notes.length).fill(null), nextMiss: 0,
-        counts: {Perfect: 0, Good: 0, Normal: 0, Miss: 0}, points: 0, extra: 0, combo: 0, maxCombo: 0, flashes: []};
-      renderLiveScore(game.grading);
+    if (practicing) {
+      if (microphone) {
+        beginRecording(game, audio, microphone);
+      } else {
+        game.grading = {heads: Array(notes.length).fill(null), nextMiss: 0,
+          counts: {Perfect: 0, Good: 0, Normal: 0, Miss: 0}, points: 0, extra: 0, combo: 0, maxCombo: 0, flashes: []};
+        renderLiveScore(game.grading);
+      }
       el('results').hidden = true;
       for (let beat = 3; beat > 0; beat--) game.nodes.push(clickAt(game.start-beat*score.beat/speed, beat === 3));
       canvas.focus({preventScroll:true});
+    } else if (mode === 'replay' && micMode()) {
+      const source = audio.createBufferSource();
+      source.buffer = last.buffer;
+      source.connect(output);
+      const begin = from ?? 0;
+      source.start(game.start+begin/speed, begin/speed, (end-begin)/speed);
+      game.nodes.push(source);
     } else {
       for (const note of notes) {
-        const voice = startMidiVoice(audio, output, tone, sample, note.pitch,
-          game.start + note.start/speed, (note.end-note.start)/speed, 0, speed);
+        const voice = startMidiVoice(audio, output, tone, sample, micMode() ? note.written_pitch+offset : note.pitch,
+          game.start + note.start/speed, (note.end-note.start)/speed, 0, micMode() ? 1 : speed);
         if (voice) game.nodes.push(...voice.sources);
       }
     }
     game.frame = requestAnimationFrame(step);
   } catch (error) {
+    if (!game?.capture) microphone?.close();
     stop();
     status(error.message);
   } finally {
@@ -334,17 +405,37 @@ function release(key, eventTime, scoreRelease = true) {
 function stop(completed = false) {
   if (!game) return;
   const run = game;
+  if (run.mode === 'replay' && micMode()) {
+    positionReplay(completed ? run.end : Math.max(run.from ?? 0,clock(run)));
+  }
   for (const key of run.held.keys()) release(key, undefined, false);
   cancelAnimationFrame(run.frame);
   run.nodes.forEach(node => node.stop());
   game = null;
+  let recordingStatus;
+  if (run.capture) {
+    const {microphone, frames, buffer, written} = run.capture;
+    microphone.close();
+    el('micLevel').value = 0;
+    el('micPitch').textContent = '—';
+    const end = written / buffer.sampleRate * run.speed;
+    if (end > 0) {
+      const notes = run.notes.filter(n => n.start < end);
+      recording = {key:run.chart.key, first:run.chart.first, last:run.chart.last, buffer, frames, speed:run.speed, end, notes};
+      scoreTake(recording);
+      recordingStatus = frames.some(frame => frame.pitch != null)
+        ? '录音已结束，可回放本次吹奏。' : '未检测到稳定音高，请检查麦克风输入电平。';
+    } else if (completed) {
+      recordingStatus = '未收到麦克风数据，请检查系统录音设备。';
+    }
+  }
   if (completed && run.mode === 'practice') {
     attempts.set(run.chart.key, {notes:run.recorded, speed:run.speed, grading:run.grading});
   }
   if (!completed) clearJudgements();
   renderLiveScore();
   renderResult();
-  status(completed && run.mode === 'practice' ? '练习完成。' : completed ? '播放完成。' : '已停止。');
+  status(recordingStatus ?? (completed && run.mode === 'practice' ? '练习完成。' : completed ? '播放完成。' : '已停止。'));
   controls();
   draw();
 }
@@ -361,15 +452,17 @@ function step() {
     }
   }
   if (time >= game.deadline) { stop(true); return; }
-  if (game.mode === 'practice') {
-    const text = time < 0 ? `倒数 ${Math.min(3, Math.ceil(-time/score.beat))}` : '跟着落块按键';
+  if (game.mode === 'replay' && micMode()) positionReplay(Math.max(game.from ?? 0,Math.min(time,game.end)));
+  if (game.mode === 'practice' || game.mode === 'record') {
+    const prompt = game.mode === 'record' ? '录音中 · 跟随金线吹奏' : '跟着落块按键';
+    const text = time < 0 ? `倒数 ${Math.min(3, Math.ceil(-time/score.beat))}` : prompt;
     if (el('status').textContent !== text) status(text);
   } else {
     const text = game.mode === 'reference' ? '正在播放基准' : '正在回放我的演奏';
     if (el('status').textContent !== text) status(text);
   }
   draw();
-  if (game.mode !== 'practice') drawComparison();
+  if (game.mode !== 'practice' && game.mode !== 'record') drawComparison();
   game.frame = requestAnimationFrame(step);
 }
 
@@ -385,6 +478,13 @@ function surface(element) {
 
 function draw() {
   const {paint, width, height} = surface(canvas);
+  if (micMode()) {
+    const frames = game?.capture?.frames ?? (game?.mode === 'reference' ? [] : attempt()?.frames ?? []);
+    const offset = game?.capture?.offset ?? game?.offset ?? attempt()?.micGrade.offset ?? micOffset(chart?.notes ?? []);
+    const position = game ? clock(game) : attempt() ? replayPosition : 0;
+    drawRecording(paint,width,height,chart?.notes ?? [],position,frames,score?.beat ?? .5,offset);
+    return;
+  }
   const lane = width/keyLetters.length, line = height-31;
   const time = game ? clock(game) : -1.25, scale = (line-12)/(2.1*(game?.speed || 1));
   const flashes = game?.grading?.flashes, now = performance.now();
@@ -392,7 +492,7 @@ function draw() {
     paint.fillStyle = game?.held.has(i+1) ? '#2c5659' : i%2 ? '#203a44' : '#1b323b';
     paint.fillRect(i*lane,0,lane,height);
     paint.fillStyle = '#455f68';
-    paint.fillRect(i*lane,0,1,height);
+    paint.fillRect(i*lane,0,i === keyLetters.length/2 ? 3 : 1,height);
     const flash = flashes?.[i];
     if (flash?.until > now) {
       paint.fillStyle = flash.color;
@@ -403,10 +503,14 @@ function draw() {
   }
   paint.save();
   paint.beginPath(); paint.rect(0,0,width,line+7); paint.clip();
-  for (const [i,note] of (game?.notes ?? chart?.notes ?? []).entries()) {
+  const notes = game?.notes ?? chart?.notes ?? [];
+  for (const [i,note] of notes.entries()) {
     const bottom = line-(note.start-time)*scale;
     const length = Math.max(3, (note.end-note.start)*scale);
-    const height = note.hold ? length : Math.min(20, length);
+    // 同轨连打时给两个短块留出间隙，长按的白色尾线仍对应真实松键时间。
+    const next = notes[i+1];
+    const space = next?.key === note.key ? (next.start-note.start)*scale - 3 : Infinity;
+    const height = note.hold ? length : Math.max(2, Math.min(20, length, space));
     const top = bottom-height;
     if (bottom < 0 || top > line+7) continue;
     const x = (note.key-1)*lane+6, blockWidth = Math.max(2,lane-12);
@@ -432,28 +536,67 @@ function drawComparison() {
   const last = attempt(), target = chart;
   if (!last || !target) return;
   const {paint, width} = surface(el('comparison'));
-  const left = 82, start = Math.min(0, last.notes[0]?.start ?? 0);
-  const end = Math.max(duration(last.notes), target.end, .1);
-  const x = t => left + (t-start)*(width-left-8)/(end-start);
+  const left = comparisonLeft, start = Math.min(0, last.notes[0]?.start ?? 0);
+  const end = last.micGrade ? last.end : Math.max(duration(last.notes), target.end, .1);
+  const x = t => left + (t-start)*(width-left-comparisonRight)/(end-start);
   for (const [label, notes, top] of [['基准',target.notes,15], ['我的演奏',last.notes,52]]) {
     paint.font = '13px sans-serif'; paint.fillStyle = '#24434f';
     paint.fillText(label,9,top+15);
+    if (last.micGrade && notes === last.notes) {
+      for (const frame of last.frames) {
+        if (frame.pitch == null || frame.time < 0) continue;
+        paint.fillStyle = frame.match ? '#227c68' : '#bf622c';
+        paint.fillRect(x(frame.time),top,Math.max(1,x(frame.time+frame.length)-x(frame.time)),20);
+      }
+      continue;
+    }
     for (const note of notes) {
-      paint.fillStyle = keyColors[note.key-1];
-      paint.fillRect(x(note.start),top,Math.max(2,x(note.end)-x(note.start)),20);
+      if (note.start >= end) break;
+      paint.fillStyle = last.micGrade ? '#7096a6' : keyColors[note.key-1];
+      paint.fillRect(x(note.start),top,Math.max(2,x(Math.min(end,note.end))-x(note.start)),20);
     }
   }
   paint.fillStyle = '#617a84'; paint.fillRect(x(0),7,1,72);
-  if (game && game.mode !== 'practice') {
+  if (last.micGrade || (game && game.mode !== 'practice')) {
     paint.fillStyle = '#c56933';
-    paint.fillRect(x(clock(game)),7,2,72);
+    paint.fillRect(x(last.micGrade && game?.mode !== 'reference' ? replayPosition : clock(game)),7,2,72);
   }
 }
 
 function renderResult() {
   const last = attempt();
+  showReplayTimeline(last?.micGrade ? last : null);
+  el('comparison').dataset.seekable = !!last?.micGrade;
   el('results').hidden = !last;
   if (!last) return;
+  if (last.micGrade) {
+    const {total,hits,results} = last.micGrade;
+    const [,rank] = ranks.find(([minimum]) => total >= minimum*100);
+    el('resultRank').textContent = rank;
+    el('resultRank').dataset.tier = rank.startsWith('S') ? 'top' : '';
+    el('resultScore').textContent = total+' / 100';
+    el('summary').textContent = `${octaveName(last.micGrade.offset)} · 音准命中 ${hits} / ${results.length} · 音长达标 ${results.filter(r => r.coverage >= .7 && r.coverage <= 1.25).length} / ${results.length}`;
+    const tips = [];
+    for (const [i,result] of results.entries()) {
+      if (tips.length >= 5) break;
+      const label = `第 ${i+1} 音（${last.notes[i].label}）`;
+      if (!result.correct) {
+        const target = pitchText(last.notes[i].written_pitch+last.micGrade.offset);
+        tips.push(label + (result.voiced ? `目标 ${target}，主要识别为 ${pitchText(result.detected)}。` : '未检测到吹奏。'));
+      }
+      else if (result.connected) tips.push(label + '与前一个同音连在一起，试着轻吐一下重新起音。');
+      else if (result.coverage < .7) tips.push(label + `有效音长约 ${Math.round(result.coverage*100)}%，可以多保持一会儿。`);
+      else if (result.coverage > 1.25) tips.push(label + '收音偏晚。');
+      else if (result.onset > .1) tips.push(label + '起音偏' + timingDetail((result.first-last.notes[i].start)*1000/last.speed) + '。');
+    }
+    el('suggestions').replaceChildren(...tips.map(text => {
+      const item = document.createElement('li');
+      item.textContent = text;
+      return item;
+    }));
+    drawComparison();
+    return;
+  }
   const target = chart.notes, suggestions = [];
   const {counts, extra, maxCombo} = last.grading, missed = counts.Miss;
   const total = scoreTotal(last.grading);
@@ -517,9 +660,32 @@ el('phrase').onchange = () => chooseRange(chart?.first === chart?.last ? '' : el
 el('lastPhrase').onchange = () => chooseRange();
 el('backing').onchange = controls;
 el('backingVolume').oninput = updateBackingVolume;
-el('begin').onclick = () => start('practice');
+el('micOctave').onchange = () => {
+  if (recording) scoreTake(recording);
+  renderResult();
+  draw();
+  status(attempt() ? '已按所选八度重新评分。' : '已更新参考音高。');
+};
+el('inputMode').onchange = () => {
+  updateMode();
+  chooseRange();
+  status(micMode() ? '点击「开始录音练习」连接麦克风。' : '跟着落块按键。');
+};
+el('begin').onclick = () => start(micMode() ? 'record' : 'practice');
 el('reference').onclick = () => start('reference');
-el('replay').onclick = () => start('replay');
+bindTimelines();
+el('lastTakeRange').onclick = () => {
+  el('phrase').value = recording.first;
+  chooseRange(String(recording.last));
+};
+el('replay').onclick = () => {
+  if (!micMode()) return start('replay');
+  if (game?.mode === 'replay') return stop();
+  playClip(replayPosition >= recording.end-.001 ? 0 : replayPosition, recording.end);
+};
 el('stop').onclick = () => stop();
+window.addEventListener('pagehide', () => {
+  if (game?.capture) game.capture.microphone.close();
+});
 new ResizeObserver(() => { draw(); drawComparison(); }).observe(canvas);
 loadScore().then(() => status('选好起始乐句、结束乐句和速度，开始练习。')).catch(error => status(error.message));

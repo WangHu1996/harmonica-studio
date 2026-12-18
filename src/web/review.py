@@ -9,7 +9,7 @@ import webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from audio.review_audio import audio_for_review, playback_grid, wav_bytes
+from audio.review_audio import audio_for_review, playback_grid, practice_backing, wav_bytes
 from core.project import calibration_state, compact_note, compact_project, notes_by_phrase, read_project
 from core.workflow import project_lock, project_media, save_midi_project, write_json, write_project
 from exports.jianpu import label as score_label
@@ -183,8 +183,52 @@ def apply_calibration(data, request, previous_notes, grid_changed):
         data["timing_edited"] = True
 
 
-PRACTICE_KEY_COUNT = 8
+PRACTICE_KEY_COUNT = 6
 PRACTICE_HOLD_BEATS = 3
+
+
+def practice_keys(pitches):
+    """全曲统一按音高安排落轨，连续同音共用一个键。"""
+    if not pitches:
+        return []
+    # 将连打看成一个音，避免重复次数影响前后旋律的走向。
+    runs = [p for i, p in enumerate(pitches) if not i or pitches[i-1] != p]
+    lanes = range(1, PRACTICE_KEY_COUNT + 1)
+    low, high = min(runs), max(runs)
+    center = (PRACTICE_KEY_COUNT + 1) / 2
+    # 窄音域集中在中间，宽音域压缩到六轨。相同音高始终有相同的首选位置。
+    scale = (PRACTICE_KEY_COUNT - 1) / max(10, high - low)
+    targets = [center + (pitch - (low + high) / 2) * scale for pitch in runs]
+    costs = {key: (key - targets[0]) ** 2 for key in lanes}
+    parents = []
+    for i in range(1, len(runs)):
+        interval = runs[i] - runs[i-1]
+        # 级进走相邻轨，跳进允许跨轨。用整段旋律选择路径，长音阶到边界时可提前折返。
+        step = min(3, max(1, round(abs(interval) / 2))) * (1 if interval > 0 else -1)
+        next_costs = {}
+        previous = {}
+        for key in lanes:
+            choices = []
+            for last in lanes:
+                if key == last:
+                    continue
+                move = key - last
+                reversal = 10 if move * step < 0 else 0
+                choices.append((costs[last] + reversal + abs(move - step), last))
+            cost, previous[key] = min(choices)
+            next_costs[key] = cost + (key - targets[i]) ** 2
+        parents.append(previous)
+        costs = next_costs
+
+    path = [min(lanes, key=costs.get)]
+    for previous in reversed(parents):
+        path.append(previous[path[-1]])
+    keys = []
+    for i, pitch in enumerate(pitches):
+        if not i or pitches[i-1] != pitch:
+            key = path.pop()
+        keys.append(key)
+    return keys
 
 
 def practice_score(data):
@@ -196,25 +240,17 @@ def practice_score(data):
         degree, _, _ = score_label(note)
         if degree != "0" and event["end"] > event["start"]:
             phrases.setdefault(note["phrase"], []).append(dict(
-                start=event["start"], end=event["end"], pitch=event["pitch"], label=note["label"],
+                start=event["start"], end=event["end"], pitch=event["pitch"], written_pitch=note["pitch"],
+                label=note["label"],
                 hold=event["beats"] >= PRACTICE_HOLD_BEATS))
     result = []
-    song_uses = [0] * PRACTICE_KEY_COUNT
-    previous_key = None
-    hand_size = PRACTICE_KEY_COUNT // 2
+    pitches = [n["pitch"] for notes in phrases.values() for n in notes]
+    keys = iter(practice_keys(pitches))
     for phrase, notes in phrases.items():
         start = notes[0]["start"]
         notes[-1]["hold"] = True
-        phrase_uses = [0] * PRACTICE_KEY_COUNT
         for note in notes:
-            # 连续两音用不同键，优先补足当前乐句和全曲中使用较少的键，再考虑双手交替。
-            key = min(range(PRACTICE_KEY_COUNT), key=lambda k: (
-                k == previous_key, phrase_uses[k], song_uses[k],
-                previous_key is not None and k // hand_size == previous_key // hand_size))
-            phrase_uses[key] += 1
-            song_uses[key] += 1
-            previous_key = key
-            note["key"] = key + 1
+            note["key"] = next(keys)
             note["start"] -= start
             note["end"] -= start
         result.append(dict(id=phrase, start=start, notes=notes))
@@ -235,6 +271,9 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
         ("/practice", "practice.html", "text/html; charset=utf-8"),
         ("/review.js", "review.js", "text/javascript; charset=utf-8"),
         ("/practice.js", "practice.js", "text/javascript; charset=utf-8"),
+        ("/practice-timeline.js", "practice-timeline.js", "text/javascript; charset=utf-8"),
+        ("/microphone.js", "microphone.js", "text/javascript; charset=utf-8"),
+        ("/mic-capture.js", "mic-capture.js", "text/javascript; charset=utf-8"),
         ("/midi-sample.js", "midi-sample.js", "text/javascript; charset=utf-8"),
         ("/web-ui.css", "web-ui.css", "text/css; charset=utf-8"),
     )}
@@ -287,8 +326,13 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
             if self.path in static:
                 body, mime = static[self.path]
                 return self.reply(200, mime, body)
-            if self.path in ("/soundtrack", "/original"):
+            if self.path in ("/soundtrack", "/original", "/soundtrack-50", "/soundtrack-75"):
                 try:
+                    if self.path.startswith("/soundtrack-"):
+                        if not target:
+                            raise ValueError("找不到伴奏。")
+                        speed = int(self.path.split("-")[-1]) / 100
+                        return self.reply(200, "audio/wav", practice_backing(target, speed))
                     tracks, _, _, _ = review_audio()
                     return self.reply(200, "audio/wav", tracks[self.path])
                 except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:

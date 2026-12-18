@@ -17,6 +17,20 @@ from exports.midi import DEFAULT_MIDI_PROGRAM, MIDI_LENGTHS, PPQ, midi_bytes, st
 
 
 class ReviewAudioTests(unittest.TestCase):
+    def test_microphone_practice_slows_backing_without_transposing(self):
+        import wave
+        from audio.review_audio import practice_backing
+
+        samples = np.sin(2*np.pi*440*np.arange(RATE*3)/RATE)
+        for speed in (.5, .75):
+            with self.subTest(speed=speed), patch("audio.review_audio.decode", return_value=samples):
+                wav = practice_backing(Path("伴奏.wav"), speed)
+                with wave.open(io.BytesIO(wav)) as stream:
+                    pcm = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2")
+                frequency = np.argmax(abs(np.fft.rfft(pcm))) * RATE / len(pcm)
+                self.assertAlmostEqual(frequency, 440, delta=2)
+                self.assertAlmostEqual(len(pcm)/RATE, 3/speed, delta=.01)
+
     def test_bpm_multiplier_preserves_timing_and_calibration(self):
         from web.review import apply_grid, apply_structure
 
@@ -76,15 +90,15 @@ class ReviewAudioTests(unittest.TestCase):
         ]}
         self.assertEqual(practice_score(data), [
             {"id": 2, "start": .75, "notes": [
-                {"start": 0., "end": .25, "pitch": 68, "key": 1, "label": "#4", "hold": False},
-                {"start": .5, "end": 1., "pitch": 72, "key": 5, "label": "[1]", "hold": True},
+                {"start": 0., "end": .25, "pitch": 68, "written_pitch": 66, "key": 3, "label": "#4", "hold": False},
+                {"start": .5, "end": 1., "pitch": 72, "written_pitch": 72, "key": 5, "label": "[1]", "hold": True},
             ]},
             {"id": 7, "start": 2.75, "notes": [
-                {"start": 0., "end": .5, "pitch": 67, "key": 2, "label": "5", "hold": True},
+                {"start": 0., "end": .5, "pitch": 67, "written_pitch": 67, "key": 3, "label": "5", "hold": True},
             ]},
         ])
 
-    def test_practice_balances_keys_even_for_repeated_pitches(self):
+    def test_practice_repeats_stay_on_one_key_across_phrases(self):
         from web.review import practice_score
 
         data = {"duration": 16., "beat_seconds": .5, "rhythm_zero": 0., "notes": [
@@ -94,9 +108,21 @@ class ReviewAudioTests(unittest.TestCase):
         phrases = practice_score(data)
         self.assertEqual(practice_score(data), phrases)
         keys = [note["key"] for phrase in phrases for note in phrase["notes"]]
-        self.assertEqual(sorted(keys), sorted(list(range(1, 9)) * 2))
-        self.assertTrue(all(a != b for a, b in zip(keys, keys[1:])))
+        self.assertEqual(len(set(keys)), 1)
+        self.assertIn(keys[0], (3, 4))
         self.assertTrue(all(note["pitch"] == 72 for phrase in phrases for note in phrase["notes"]))
+
+    def test_practice_six_key_melody_patterns(self):
+        from web.review import practice_keys
+
+        scale = [60, 62, 64, 65, 67, 69, 67, 65, 64, 62, 60]
+        self.assertEqual(practice_keys(scale), [1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1])
+        motif = practice_keys([60, 62, 64] * 3)
+        self.assertEqual(motif, motif[:3] * 3)
+        self.assertEqual(practice_keys([]), [])
+        chromatic = practice_keys(list(range(60, 76)))
+        self.assertTrue(all(1 <= key <= 6 for key in chromatic))
+        self.assertTrue(all(a != b for a, b in zip(chromatic, chromatic[1:])))
 
     def test_practice_holds_only_phrase_end_or_at_least_three_beats(self):
         from web.review import practice_score

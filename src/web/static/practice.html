@@ -13,6 +13,11 @@ button,select{font:inherit;color:inherit;background:#fff;border:1px solid #b7c5c
 button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,canvas:focus-visible{outline:3px solid #37748d}
 .strong{background:#244f63;color:#fff;border-color:#244f63}.muted{color:#4b5e6a;font-size:.91rem}
 .game{margin-top:12px;background:#172e36;border-radius:8px;overflow:hidden;color:#eff5f4}
+[hidden]{display:none!important}
+#micHud{display:flex;align-items:center;flex-wrap:wrap;gap:14px;padding:12px 16px;border-bottom:1px solid #455f68}
+#micHud meter{width:100px;vertical-align:middle}
+#micHud output{font-variant-numeric:tabular-nums;color:#8fe4ce}
+#micHud span:last-child{margin-left:auto}
 .playfield{position:relative}
 .game-hud{display:flex;justify-content:space-between;padding:9px 14px;border-bottom:1px solid #455f68;font-size:.84rem;color:#c7dcdf}
 .game-hud output{margin-left:6px;color:#fff;font-weight:700;font-size:1.18rem;font-variant-numeric:tabular-nums}
@@ -27,7 +32,7 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
 [data-judgement=Normal]{--judgement-color:#bfceff}
 [data-judgement=Miss]{--judgement-color:#ff9da6}
 #fallingNotes{display:block;width:100%;height:324px;outline-offset:-3px}
-.keys{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:3px;padding:0 4px 4px}
+.keys{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;padding:0 4px 4px}
 .keys button{touch-action:none;user-select:none;min-width:0;padding-inline:0;border-color:#526975;background:#243e48;color:var(--key-color);font-weight:650;font-variant-numeric:tabular-nums}
 .keys button[aria-pressed=true]{background:var(--key-color);color:#102e36;border-color:var(--key-color)}
 .backing-volume{display:inline-flex;align-items:center;gap:6px}
@@ -46,14 +51,30 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
 .result-judgements dt{font-size:.83rem}.result-judgements dd{margin:0;color:#fff;font-weight:700;font-variant-numeric:tabular-nums}
 .grading-rules summary{cursor:pointer;width:max-content}
 .grading-rules p{line-height:1.5}
+.range-heading,.replay-tools{justify-content:space-between;margin:12px 0 5px}
+.timeline-scroll{overflow-x:auto;padding:5px 16px}
+.phrase-track{height:34px;position:relative;border-radius:5px;background:#edf2f2}
+.phrase-track button{position:absolute;inset-block:0;min-width:0;padding:0;border-radius:5px;overflow:hidden;font-size:.87rem}
+.phrase-track .phrase{background:#e6edee;border:1px solid #c4d1d4;color:#445d66}
+.phrase-track .phrase[aria-pressed=true]{background:#d6efe4;color:#18583f;border-color:#89bda7}
+.phrase-track .phrase[aria-current=true],.note-strip button[aria-current=true]{background:#244f63;color:white}
+.phrase-track .handle{width:16px;touch-action:none;cursor:ew-resize;color:white;background:#244f63;border:0;z-index:1}
+#rangeStart{transform:translateX(-100%);border-radius:6px 0 0 6px}
+#rangeEnd{border-radius:0 6px 6px 0}
+.phrase-track button:focus-visible{outline-offset:-3px;outline-color:#d69526}
+.replay-clock{font-variant-numeric:tabular-nums}
+#replaySeek{display:block;width:calc(100% - 16px);margin:4px 8px 10px;cursor:pointer}
+.note-strip{position:relative;display:flex;gap:5px;overflow-x:auto;padding:5px 0}
+.note-strip button{flex:none;min-width:38px;padding:.32em .5em;font-weight:650}
+#comparison[data-seekable=true]{cursor:crosshair;touch-action:pan-y}
 @media(max-width:600px){body{padding:16px 10px 32px}section{padding:10px}#fallingNotes{height:286px}}
 </style>
 <header><div><h1>乐句练习</h1><div id="songTitle" class="muted"></div></div>
   <nav class="page-nav" aria-label="工作区"><a href="/" data-studio hidden>工程</a><a id="reviewTab" href="./">校准 MIDI</a><a aria-current="page" href="practice">乐句练习</a><a href="/export" data-studio hidden>导出</a></nav></header>
-<section aria-label="键盘练习">
+<section aria-label="乐句练习">
   <div class="bar">
-    <label>起始乐句 <select id="phrase" disabled></select></label>
-    <label>结束乐句 <select id="lastPhrase" disabled></select></label>
+    <label>练习方式 <select id="inputMode"><option value="keyboard">六键键盘</option><option value="mic">口琴录音</option></select></label>
+    <label id="octaveControl" hidden>吹奏八度 <select id="micOctave"><option value="auto">自动识别</option><option value="0">按谱面</option><option value="12">高八度</option><option value="-12">低八度</option></select></label>
     <label>速度 <select id="speed" disabled><option value="1">原速</option><option value=".75">75%</option><option value=".5">50%</option></select></label>
     <label>MIDI 音色 <select id="midiProgram" disabled></select></label>
     <label><input id="backing" type="checkbox" disabled> 播放伴奏</label>
@@ -63,14 +84,36 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
     </label>
     <button id="begin" class="strong" disabled>开始练习</button><button id="reference" disabled>听基准</button><button id="stop" disabled>停止</button>
   </div>
-  <p class="muted help">音块到线时按下所在轨道的键。短块点按，白色尾端到线时松开长按键。</p>
+  <div class="bar range-heading">
+    <div class="bar"><strong>练习范围</strong>
+      <label>从 <select id="phrase" disabled></select></label>
+      <label>到 <select id="lastPhrase" disabled></select></label>
+      <button id="wholeSong" disabled>全曲</button>
+      <button id="lastTakeRange" hidden>返回录音范围</button>
+    </div>
+    <span class="muted">点击选单句，拖动左右手柄选多句</span>
+  </div>
+  <div class="timeline-scroll">
+    <div class="phrase-track" id="rangeTrack" role="group" aria-label="练习范围">
+      <button class="handle" id="rangeStart" role="slider" aria-label="起始乐句" disabled>Ⅱ</button>
+      <button class="handle" id="rangeEnd" role="slider" aria-label="结束乐句" disabled>Ⅱ</button>
+    </div>
+  </div>
+  <p class="muted help" id="keyHelp">左手 D F G，右手 H J K。同音连打时每个音都要松开再按。短块点按，长块在白色尾端到线时松开。</p>
+  <p class="muted help" id="micHelp" hidden>戴耳机，允许麦克风访问。三拍倒数后，简谱到金线时吹奏。下方绿色表示音准匹配，橙色表示偏差。录音仅在本页保留最近一次。</p>
   <div class="game">
-    <div class="game-hud">
+    <div id="micHud" hidden>
+      <label>麦克风 <meter id="micLevel" min="0" max="1" value="0"></meter></label>
+      <span>吹奏 <output id="micPitch">—</output></span>
+      <span>判定 <output id="octaveStatus"></output></span>
+      <span>目标 <output id="targetPitch">—</output></span>
+    </div>
+    <div class="game-hud" id="keyHud">
       <span>实时分数 <output id="liveScore" aria-label="实时分数" aria-live="off">0</output></span>
       <span>连击 <output id="liveCombo" aria-label="连击" aria-live="off">0</output></span>
     </div>
     <div class="playfield">
-      <canvas id="fallingNotes" tabindex="0" aria-label="落块练习区，从左到右为 S D F G H J K L"></canvas>
+      <canvas id="fallingNotes" tabindex="0" aria-label="落块练习区，从左到右为 D F G H J K"></canvas>
       <div class="judgements" aria-hidden="true">
         <div id="headJudgement" class="head-judgement" hidden><strong></strong><span class="judgement-offset"></span></div>
         <div id="tailJudgement" class="tail-judgement" hidden><strong></strong><span class="judgement-offset"></span></div>
@@ -82,12 +125,23 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
   <details class="grading-rules muted"><summary>判定规则</summary><p id="timingRules"></p></details>
 </section>
 <section id="results" aria-labelledby="resultsTitle" hidden>
-  <div class="bar result-heading"><h2 id="resultsTitle">本次练习</h2><button id="replay" disabled>回放我的演奏</button></div>
+  <div class="bar result-heading"><h2 id="resultsTitle">本次练习</h2>
+    <div class="bar"><button id="replayAll" hidden>从头回放</button><button id="replay" disabled>回放我的演奏</button></div>
+  </div>
+  <div id="recordingTimeline" hidden>
+    <div class="bar replay-tools"><span class="muted">点击乐句或单音回听，拖动进度条定位</span>
+      <output id="replayClock" class="replay-clock"></output>
+    </div>
+    <div class="timeline-scroll"><div id="replayPhrases" class="phrase-track" role="group" aria-label="回听乐句"></div></div>
+    <input id="replaySeek" type="range" min="0" step=".001" aria-label="录音回放位置">
+    <div class="bar"><strong id="replayPhraseLabel"></strong><span class="muted" id="replayNoteLabel"></span></div>
+    <div id="replayNotes" class="note-strip" role="group" aria-label="回听单音"></div>
+  </div>
   <div class="result-score">
     <strong id="resultRank" aria-label="成绩等级"></strong>
     <div><output id="resultScore" aria-label="最终分数" aria-live="off"></output><div id="summary" class="summary"></div></div>
   </div>
-  <dl class="result-judgements" aria-label="起音判定统计">
+  <dl class="result-judgements" id="keyCounts" aria-label="起音判定统计">
     <div data-judgement="Perfect"><dt>PERFECT</dt><dd id="countPerfect"></dd></div>
     <div data-judgement="Good"><dt>GOOD</dt><dd id="countGood"></dd></div>
     <div data-judgement="Normal"><dt>NORMAL</dt><dd id="countNormal"></dd></div>
@@ -97,5 +151,7 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
   <ul id="suggestions" class="results-list"></ul>
 </section>
 <script src="midi-sample.js" defer></script>
+<script src="microphone.js" defer></script>
+<script src="practice-timeline.js" defer></script>
 <script src="practice.js" defer></script>
 </html>

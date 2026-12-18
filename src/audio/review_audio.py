@@ -47,6 +47,14 @@ def _warp(samples, source, target):
     return origin / RATE, result[:length]
 
 
+def practice_backing(path, speed):
+    """口琴慢练时拉长伴奏，保留原调，便于按同一张谱吹奏。"""
+    samples = decode(path)
+    source = np.array([0., len(samples) / RATE])
+    _, stretched = _warp(samples, source, source/speed)
+    return wav_bytes(stretched)
+
+
 def audio_for_review(data, original, backing):
     """返回可播放波形与其零点在成片音轨中的位置。浏览器只播放重叠区。"""
     soundtrack = decode(backing)
