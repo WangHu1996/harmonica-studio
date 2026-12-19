@@ -76,3 +76,12 @@ def metronome(start, seconds, speed, beat, phase):
         if a < len(result):
             result[a:a+len(t)] += tick[:len(result)-a]
     return result
+
+
+def keyboard(program, folder, speed):
+    if program == HARMONICA_SYNTH:
+        return np.empty(0, dtype="float32"), False, speed
+    loops = {p: loop for p, _, loop in MIDI_TONES}
+    if program not in loops:
+        raise ValueError("未知的键盘音色")
+    return _bank(folder / f"{program}.mp3"), bool(loops[program]), speed

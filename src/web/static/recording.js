@@ -10,6 +10,23 @@ const mixFields = [
   ['predelay','预延迟',0,150,1,'ms'], ['fade','交叉淡化',5,100,1,'ms']
 ];
 
+const fxFields = [
+  ['level','监听音量',0,100,1,20,'%'], ['low','低频',-12,12,.5,0,'dB'],
+  ['mid','中频',-12,12,.5,0,'dB'], ['high','高频',-12,12,.5,0,'dB'],
+  ['threshold','压缩阈值',-60,0,1,-18,'dB'], ['ratio','压缩比',1,12,.5,1,':1'],
+  ['wet','混响量',0,100,1,12,'%'], ['decay','混响时间',.3,5,.1,1.5,'s']
+];
+
+const insertFields = fxFields.slice(1,6);
+for (const [name,title,min,max,step,,unit] of insertFields) mixFields.push([name,title,min,max,step,unit]);
+
+function liveFx() {
+  const fx = Object.fromEntries(fxFields.map(([name])=>[name,el('fx-'+name).valueAsNumber]));
+  fx.level = el('listenInput').checked ? fx.level/100 : 0;
+  fx.wet /= 100;
+  return fx;
+}
+
 function recRange() {
   const first = el('phrase').selectedIndex+1;
   return {first,last:first+el('lastPhrase').selectedIndex};
@@ -59,8 +76,13 @@ function refreshRecordingControls(locked) {
   el('savePractice').hidden = !visible || !last || !!last.saved || last.speed !== 1;
   if (!visible) return;
   for (const input of document.querySelectorAll('#recorder button,#recorder select,#recorder input,#mixPanel button,#mixPanel input,#savePractice')) {
+    if (input.closest('#liveEffects')) continue;
     input.disabled = locked || !album;
   }
+  el('mixEffect').disabled = locked || !album;
+  el('mixEffect').options[1].disabled = !score.native_audio;
+  el('copyMonitor').disabled = !score.native_audio || !album || (locked && !mixPlayer?.native);
+  el('liveEffects').hidden = !score.native_audio;
   el('nativeStop').disabled = !nativeSession;
   el('takeRefresh').disabled = locked;
   el('nativeBegin').disabled = el('measureDelay').disabled = locked || !hardware.length || !album;
@@ -122,7 +144,9 @@ function setAlbum(result) {
 async function refreshAlbum() {
   const result = await recordRequest('state');
   setAlbum(result);
-  for (const [key] of mixFields) el('mix-'+key).value = album.mix[key];
+  el('mixEffect').value = String(album.mix.realtime || 0);
+  for (const [key] of mixFields)
+    el('mix-'+key).value = album.mix[key] ?? insertFields.find(f=>f[0]===key)?.[5];
   updateMixValues();
   el('mixSeek').max = score.duration;
   updateMixClock();
@@ -305,7 +329,7 @@ async function captureNative(measure) {
   try {
     while (nativeSession) {
       await new Promise(resolve => setTimeout(resolve,65));
-      const info = await recordRequest(finishRequested ? (measure ? 'cancel' : 'finish') : 'poll',{session:nativeSession});
+      const info = await recordRequest(finishRequested ? (measure ? 'cancel' : 'finish') : 'poll',{session:nativeSession,fx:measure?null:liveFx()});
       const received = performance.now();
       if (!info.running) {
         timeline?.stop();
@@ -326,7 +350,8 @@ async function captureNative(measure) {
         return;
       }
       el('micLevel').value = Math.min(1,info.level*3);
-      const pitch = info.level>.004 && info.samples.length===2048 ? detectPitch(info.samples,config.rate) : null;
+      const pitch = 'pitch' in info ? info.pitch :
+        (info.level>.004 && info.samples.length===2048 ? detectPitch(info.samples,config.rate) : null);
       el('micPitch').textContent = pitchText(pitch);
       if (measure) {
         recMessage('正在回录扫频，请保持安静…');
@@ -370,16 +395,19 @@ function mixMessage(message) {
 }
 
 function updateMixValues() {
-  const mix = {};
+  const mix = {realtime:Number(el('mixEffect').value)};
+  for (const [name] of insertFields) el('mix-'+name).parentElement.hidden = !mix.realtime;
+  el('copyMonitor').hidden = !mix.realtime;
   for (const field of mixFields) {
     const name = field[0], unit = field.at(-1);
     const value = el('mix-'+name).valueAsNumber;
     mix[name] = value;
-    el('value-'+name).textContent = value===-60 ? '静音' : value+' '+unit;
+    el('value-'+name).textContent = value===-60 && ['voice','backing'].includes(name) ? '静音' : value+' '+unit;
   }
   if (mixPlayer?.native) {
     const gain = value => value<=-60 ? 0 : 10**(value/20);
     const voice = gain(mix.voice);
+    if (mix.realtime) mixPlayer.native.mix(mix);
     mixPlayer.native.gains({voice,backing:gain(mix.backing),wet:voice*mix.wet/100});
   } else if (mixPlayer) {
     const at = studioAudio.currentTime;
@@ -467,12 +495,13 @@ async function previewMix(time) {
   await ensureStudioAudio();
   await saveMix();
   mixMessage('正在拼接已确认乐句并加载原始伴奏…');
+  if (album.mix.realtime && !NativeAudio.enabled()) throw Error('实时效果需要将试听输出切换为 C++ 声卡。');
   const native = await NativeAudio.play({scene:'mix',revision:score.revision,generation:album.generation,
     mix:album.mix,seek:time>=score.duration ? 0 : time},score.duration);
   if (native) {
     mixPlayer = {native};
     el('mixPlay').textContent = '暂停试听';
-    mixMessage('C++ 混音试听 · 音量和混响量实时生效，修改混响时间或预延迟后重新计算。');
+    mixMessage(album.mix.realtime ? 'C++ 实时混音 · 调整 EQ、压缩和混响会同步更新试听。' : 'C++ 混音试听 · 音量和混响量实时生效，修改混响时间或预延迟后重新计算。');
     function tick() {
       if (mixPlayer?.native !== native) return;
       const position = native.read();
@@ -488,6 +517,7 @@ async function previewMix(time) {
     tick();
     return;
   }
+  if (album.mix.realtime) throw Error('C++ 声卡未能启动，请检查输出设备，或选择卷积混响。');
   const [voice,backing,room] = await Promise.all([
     recordRequest('preview'),score.has_backing ? studioBacking() : null,
     recordRequest('impulse',{mix:album.mix})
@@ -509,7 +539,7 @@ async function previewMix(time) {
 }
 
 async function refreshRoom() {
-  if (!mixPlayer) return;
+  if (!mixPlayer || album.mix.realtime) return;
   if (mixPlayer.native) {
     const now = mixPlayer.native.read();
     stopMix();
@@ -533,6 +563,16 @@ async function exportAudio(action) {
 }
 
 function bindRecorder() {
+  el('listenInput').checked = false;
+  for (const [name,title,min,max,step,value,unit] of fxFields) {
+    const label = document.createElement('label'), input = document.createElement('input');
+    const display = document.createElement('output');
+    Object.assign(input,{type:'range',id:'fx-'+name,min,max,step,value});
+    input.oninput = ()=>{ display.textContent = input.value+unit; };
+    input.oninput();
+    label.append(title,input,display);
+    el('liveSliders').append(label);
+  }
   // 原生试听和正式录音共享设备配置。仅用户主动更改后保存，不在枚举时改写默认设备。
   const persist = () => {
     if (hardware.length) saveDevice().catch(error => recMessage(error.message));
@@ -575,6 +615,26 @@ function bindRecorder() {
     label.append(title,input,value);
     el('mixSliders').append(label);
   }
+  el('mixEffect').onchange = () => {
+    // 卷积与插入式效果不能在同一次播放中互换，切换后需要重新开始试听。
+    const playing = !!mixPlayer;
+    if (playing) stopMix();
+    updateMixValues();
+    if (playing) mixMessage('已切换口琴效果，请重新试听混音。');
+  };
+  el('copyMonitor').onclick = () => {
+    // 把「耳机监听与实时效果」的参数复制到整曲混音，跳过只影响耳机的监听音量。
+    for (const [name] of fxFields) {
+      if (name === 'level') continue;
+      const target = el('mix-'+name);
+      if (target) target.value = el('fx-'+name).value;
+    }
+    el('mixEffect').value = '1';
+    const playing = !!mixPlayer;
+    if (playing) stopMix();
+    updateMixValues();
+    mixMessage(playing ? '已复制监听参数，请重新试听混音。' : '已复制监听参数。');
+  };
   el('mixPlay').onclick = () => {
     if (mixPlayer) return stopMix();
     studioAction(()=>previewMix(el('mixSeek').valueAsNumber),mixMessage);

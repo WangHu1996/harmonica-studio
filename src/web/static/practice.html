@@ -124,6 +124,11 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
       <button id="nativeBegin">正式录音</button><button id="nativeStop" disabled>停止录制</button>
       <span id="recordProgress"></span><span class="muted">灰色未录 · 黄色待选 · 绿色已确认</span>
     </div>
+    <details id="liveEffects" hidden><summary>耳机监听与实时效果 · 仅影响监听</summary>
+      <div class="bar"><label><input type="checkbox" id="listenInput"> 开启监听</label>
+        <span class="muted">先戴耳机，避免啸叫。使用声卡直通时请关闭软件监听。练习选择 C++ 声卡后生效，正式录音始终使用声卡。</span></div>
+      <div class="bar" id="liveSliders"></div>
+    </details>
     <details id="hardware"><summary>声卡与延迟校准</summary>
       <div class="bar"><label>输入 <select id="recInput"></select></label>
         <label>通道 <select id="recChannel"></select></label><button id="recRefresh">刷新设备</button></div>
@@ -198,6 +203,9 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
 </section>
 <section id="mixPanel" hidden>
   <div class="bar result-heading"><h2>整曲拼接与混音</h2><span class="muted">未确认的乐句留白</span></div>
+  <div class="bar"><label>口琴效果 <select id="mixEffect"><option value="0">卷积混响（原版）</option>
+    <option value="1">C++ 实时 EQ、压缩与混响</option></select></label>
+    <button id="copyMonitor">复制监听参数</button></div>
   <div id="mixSliders"></div>
   <div class="bar"><button id="mixPlay" class="strong">试听混音</button><button id="mixPhrase">从所选句试听</button>
     <input id="mixSeek" type="range" min="0" max="1" step=".01" value="0" aria-label="混音播放位置"><output id="mixClock"></output></div>

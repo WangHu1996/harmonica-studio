@@ -122,13 +122,8 @@ class NativeCapture:
 
         rate = config["rate"]
         channel = config["channel"]-1
-        entry, output = config["input"], config["output"]
-        inputs = sd.query_devices(entry, "input")
-        outputs = sd.query_devices(output, "output")
-        if inputs["hostapi"] != outputs["hostapi"] or not 0 <= channel < inputs["max_input_channels"]:
-            raise ValueError("请使用同一驱动下的输入、输出和有效输入通道。")
-        api = sd.query_hostapis(inputs["hostapi"])["name"]
-        extra = sd.WasapiSettings(auto_convert=True) if api == "Windows WASAPI" else None
+        params = engine.duplex_settings(config)
+        input_count, channels = params["channels"]
         self.guide = guide
         self.zero = zero
         self.rate = rate
@@ -138,7 +133,7 @@ class NativeCapture:
         self.peak = 0.
         self.heartbeat = time.monotonic()
         self.error = None
-        channels = min(2, outputs["max_output_channels"])
+
 
         def callback(indata, outdata, frames, timing, status):
             # 回调内不读盘、不做频谱分析，所有缓冲区在打开设备前分配。
@@ -158,9 +153,6 @@ class NativeCapture:
             if end == len(guide):
                 raise sd.CallbackStop
 
-        input_count = min(inputs["max_input_channels"], max(2, channel+1))
-        params = dict(device=(entry, output), samplerate=rate, blocksize=config["block"],
-                      channels=(input_count, channels), extra_settings=extra)
         if engine.available():
             self.engine = engine.AudioEngine(rate, len(guide), channels, input_count, channel)
             self.engine.add(np.ascontiguousarray(guide, dtype=np.float32))
@@ -203,8 +195,13 @@ class NativeCapture:
             self._sync()
         pos = self.position
         level, rms = levels(self.audio[max(0, pos-self.rate//10):pos])
-        return dict(position=(pos-self.zero)/self.rate, peak=self.peak, level=level, rms=rms,
-                    overruns=self.overruns, samples=self.audio[max(0, pos-2048):pos].tolist())
+        data = dict(position=(pos-self.zero)/self.rate, peak=self.peak, level=level, rms=rms, overruns=self.overruns)
+        window = self.audio[max(0, pos-2048):pos]
+        if self.engine is not None:
+            data["pitch"] = (engine.pitch(window, self.rate) or None) if len(window)==2048 else None
+        else:
+            data["samples"] = window.tolist()
+        return data
 
     def result(self):
         self._sync()

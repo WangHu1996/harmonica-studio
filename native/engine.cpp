@@ -7,6 +7,8 @@
 #include <numbers>
 #include <stdexcept>
 #include <vector>
+#include <memory>
+#include "live.h"
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -82,6 +84,27 @@ class Engine {
     std::atomic<float> peak{0};
     std::atomic<int> glitches{0};
     bool sealed = false;
+    std::unique_ptr<live::Monitor> monitor;
+    live::Keyboard keys;
+    std::unique_ptr<live::Monitor> insert;
+    // 第一轨是口琴干音，先处理再推音量，伴奏始终旁通。
+    void process_voice(Track& t, float* dst, Frame start, Frame frames, float goal, Frame ramp, float delta) noexcept {
+        constexpr Frame size = 256;
+        for (Frame at=0; at<frames; at+=size) {
+            float dry[size]{}, processed[2*size]{};
+            const Frame n = std::min(size, frames-at);
+            for (Frame j=0; j<n; ++j) {
+                const double p = (start+at+j)*t.step+t.offset;
+                if (p>=0 && p<t.length) dry[j] = t.resampler.sample(t.data,t.length,1,p);
+            }
+            insert->process(dry,processed,outputs,n);
+            for (Frame j=0; j<n; ++j) {
+                if (at+j<ramp) t.gain = at+j+1==ramp ? goal : t.gain+delta;
+                for (int c=0; c<outputs; ++c) dst[(at+j)*outputs+c] += processed[j*outputs+c]*t.gain;
+            }
+        }
+        t.gain = goal;
+    }
 
     // 共享混音内核。实时输出在末端保护声卡，离线保留浮点余量供全曲统一衰减。
     void mix(float* dst, Frame start, Frame frames, bool realtime) noexcept {
@@ -90,6 +113,10 @@ class Engine {
             const float goal = t.target.load(std::memory_order_relaxed);
             const Frame ramp = std::min<Frame>(frames, rate / 200);
             const float delta = ramp ? (goal - t.gain) / static_cast<float>(ramp) : 0;
+            if (k==0 && insert) {
+                process_voice(t, dst, start, frames, goal, ramp, delta);
+                continue;
+            }
             for (Frame i = 0; i < frames; ++i) {
                 if (i < ramp) t.gain = (i + 1 == ramp) ? goal : t.gain + delta;
                 const double p = (start + i) * t.step + t.offset;
@@ -102,6 +129,8 @@ class Engine {
             t.gain = goal;
         }
         if (realtime) {
+            if (monitor) monitor->process(recording + start, dst, outputs, frames);
+            keys.process(dst, outputs, rate, frames);
             for (Frame i = 0; i < frames * outputs; ++i)
                 dst[i] = std::clamp(dst[i], -1.f, 1.f);
         }
@@ -115,7 +144,10 @@ class Engine {
         }
         if (flags & (2u | 4u)) ++glitches;  // paInputOverflow / paOutputUnderflow
         const Frame seek = requested.exchange(-1);
-        if (seek >= 0) cursor.store(seek);
+        if (seek >= 0) {
+            cursor.store(seek);
+            if (insert) insert->reset();
+        }
         if (paused.load()) return 0;
         const Frame start = cursor.load();
         const Frame take = std::min(frames, length - start);
@@ -140,6 +172,7 @@ public:
             in < 0 || selected < 0 || (in && selected >= in))
             throw std::invalid_argument("Invalid audio configuration");
         if (inputs) {
+            monitor = std::make_unique<live::Monitor>(rate);
             Pcm samples(length);
             recording = samples.mutable_data();
             std::fill_n(recording, length, 0.f);
@@ -164,6 +197,23 @@ public:
         t.gain = gain;
         t.target.store(gain);
     }
+
+    void effects(float level, float low, float mid, float high, float threshold, float ratio, float wet,
+                 float decay, float predelay) {
+        if (!inputs && !insert) {
+            if (sealed || !count || tracks[0].channels!=1) throw std::invalid_argument("Expected mono voice");
+            insert = std::make_unique<live::Monitor>(rate);
+        }
+        (inputs ? monitor : insert)->set(rate,level,low,mid,high,threshold,ratio,wet,decay,predelay);
+    }
+
+    void keyboard(const Pcm& bank, bool sustain, double speed) {
+        if (sealed || bank.ndim()!=1 || !(speed>=.5 && speed<=1)) throw std::invalid_argument("Invalid bank");
+        keys.bank.assign(bank.data(),bank.data()+bank.size());
+        keys.sustain = sustain;
+        keys.speed = speed;
+    }
+    void key(int number, int pitch, unsigned seq) { keys.event(number, pitch, seq); }
 
     void gain(int index, float value) {
         if (index < 0 || index >= count || !std::isfinite(value) || value < 0 || value > 8)
@@ -225,11 +275,20 @@ public:
 }  // namespace
 
 void bind_engine(py::module_& module) {
+    module.def("pitch", [](const Pcm& data, int rate) {
+        if (data.ndim()!=1 || data.size()>8192 || data.size()<256 || rate<8000 || rate>192000)
+            throw std::invalid_argument("Invalid pitch window");
+        py::gil_scoped_release release;
+        return live::pitch(data.data(), int(data.size()), rate);
+    });
     py::class_<Engine>(module, "AudioEngine")
         .def(py::init<int, Frame, int, int, int>(), py::arg("rate"), py::arg("frames"),
              py::arg("outputs") = 2, py::arg("inputs") = 0, py::arg("channel") = 0)
         .def("add", &Engine::add, py::arg("samples").noconvert(), py::arg("gain") = 1.f,
              py::arg("step") = 1., py::arg("offset") = 0.)
+        .def("effects", &Engine::effects)
+        .def("keyboard", &Engine::keyboard)
+        .def("key", &Engine::key)
         .def("gain", &Engine::gain)
         .def("pause", &Engine::pause)
         .def("seek", &Engine::seek)

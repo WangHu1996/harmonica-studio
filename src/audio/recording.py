@@ -3,13 +3,15 @@
 import numpy as np
 from scipy import signal
 
-from .engine import AudioEngine, Track
+from .engine import AudioEngine, Track, monitor
 from .pcm import MIX_RATE as RATE, mono_pcm, stereo, wav
 
 PAD = .75
-MIX_DEFAULTS = dict(voice=0., backing=-6., wet=15., decay=1.6, predelay=25., fade=30.)
+MIX_DEFAULTS = dict(voice=0., backing=-6., wet=15., decay=1.6, predelay=25., fade=30.,
+                    realtime=0., low=0., mid=0., high=0., threshold=-18., ratio=1.)
 LIMITS = dict(voice=(-60, 12), backing=(-60, 12), wet=(0, 100),
-              decay=(.3, 5), predelay=(0, 150), fade=(5, 100))
+              decay=(.3, 5), predelay=(0, 150), fade=(5, 100), realtime=(0, 1),
+              low=(-12, 12), mid=(-12, 12), high=(-12, 12), threshold=(-60, 0), ratio=(1, 12))
 
 
 def settings(values):
@@ -41,10 +43,20 @@ def mix_gains(config):
     return dict(voice=voice, backing=gain(config["backing"]), wet=voice*config["wet"]/100)
 
 
+def insert_settings(config):
+    if not config.get("realtime"):
+        return None
+    if AudioEngine is None:
+        raise ValueError("此工程使用实时效果，请安装 C++ 扩展或切回卷积混响。")
+    return dict(config, level=1., wet=config["wet"]/100)
+
+
 def mix_tracks(dry, backing, config, *, live=False):
     """预先算好单位增益的立体声混响返回。定位到任意帧仍带有该处应有的尾音。"""
     gains = mix_gains(config)
     tracks = dict(voice=Track(dry, gains["voice"]), backing=Track(backing, gains["backing"]))
+    if insert_settings(config):
+        return tracks
     if live or gains["wet"]:
         response = impulse(config)
         wet = np.empty((len(dry), 2), dtype=np.float32)
@@ -60,6 +72,8 @@ def mixdown(dry, backing, config):
         mixer = AudioEngine(RATE, len(dry))
         for track in tracks.values():
             track.attach(mixer, RATE)
+        if config.get("realtime"):
+            monitor(mixer, insert_settings(config))
         result = mixer.render()
     else:
         result = np.zeros((len(dry), 2), dtype=np.float32)

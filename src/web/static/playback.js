@@ -29,9 +29,21 @@ var NativeAudio;
     function enabled() { return configured && selector.value === "native"; }
     NativeAudio.enabled = enabled;
     class Transport {
+        // 键盘事件立即发送，不等 50 ms 的进度轮询。
+        key(key, pitch) {
+            const emit = (note) => {
+                if (this.done)
+                    return;
+                void send({ action: "key", session: this.session, key, pitch: note, seq: ++this.sequence })
+                    .catch(error => { console.warn(error); this.stop(); });
+            };
+            emit(pitch);
+            return { release: () => emit(0) };
+        }
         constructor(session, initial, end) {
             this.end = end;
             this.timer = 0;
+            this.sequence = 0;
             this.seekId = 0;
             this.done = false;
             this.control = {};
@@ -42,6 +54,7 @@ var NativeAudio;
         get finished() { return this.done; }
         // 视觉时钟可能领先最后一个输出缓冲。等声卡确认结束再让页面停止或循环。
         read() { return this.done ? this.end : Math.min(this.end, this.clock.read(performance.now())); }
+        mix(values) { this.control.mix = values; }
         gains(values) { this.control.gain = values; }
         seek(time) {
             this.clock = new Timeline.PlaybackClock(time, performance.now());
@@ -55,9 +68,13 @@ var NativeAudio;
             const changes = this.control;
             this.control = {};
             try {
+                if (this.monitor)
+                    changes.fx = this.monitor();
                 const status = await send({ action: "poll", session: this.session, ...changes });
                 if (this.done)
                     return;
+                if (status.capture)
+                    this.capture?.(status.capture);
                 if (!status.running) {
                     this.done = true;
                     return;

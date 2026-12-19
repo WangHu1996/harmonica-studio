@@ -10,10 +10,10 @@ import soundfile as sf
 
 from audio import engine, voices
 from audio.pcm import ANALYSIS_RATE, MIX_RATE, stereo
-from audio.recording import mix_gains, mix_tracks, settings
+from audio.recording import mix_gains, mix_tracks, settings, insert_settings
 from audio.review_audio import practice_backing
 from .local_web import STATIC_DIR
-from .recordings import device_preferences, bounded
+from .recordings import device_preferences, bounded, audio_config
 
 
 class Playback:
@@ -68,13 +68,13 @@ class Playback:
         scene = req["scene"]
         if self.wave is not None and scene != "transcribe":
             raise ValueError("扒谱页只允许原曲试听")
-        if scene not in ("review", "reference", "transcribe", "take", "mix"):
+        if scene not in ("review", "reference", "transcribe", "take", "mix", "keyboard", "microphone"):
             raise ValueError("未知的播放场景")
         if scene == "mix":
             dry = self.recordings.request(dict(req, action="mix_input"))
             backing = self.source("master") if self.recordings.backing else np.empty((0, 2), dtype="float32")
             return mix_tracks(dry, backing, settings(req["mix"]), live=True), len(dry)/MIX_RATE
-        start = bounded(req["start"], -3, self.duration+3)
+        start = bounded(req["start"], -12, self.duration+3)
         end = bounded(req["end"], start+.001, self.duration+3)
         speed = float(req.get("speed", 1))
         if speed not in (.5, .75, 1.):
@@ -93,7 +93,7 @@ class Playback:
             offset = start + bounded(req.get("offset", 0), -self.duration-30, self.duration+30)
             if scene == "take":
                 name, rate = "master", MIX_RATE
-            elif scene == "reference" and req.get("preserve") and speed != 1:
+            elif scene in ("reference", "microphone") and req.get("preserve") and speed != 1:
                 name, factor, offset = "slow"+str(round(speed*100)), 1, offset/speed
             tracks[layer] = engine.Track(self.source(name), gain(layer), rate, offset, factor)
         if scene == "take":
@@ -104,7 +104,12 @@ class Playback:
             samples = voices.melody(req["notes"], start, seconds, speed, int(req.get("program", -1)),
                                     STATIC_DIR / "midi_tones", preserve=req.get("preserve"), plain=scene=="transcribe")
             tracks["midi"] = engine.Track(samples, gain("midi"))
-        if req.get("beat"):
+        if scene in ("keyboard", "microphone"):
+            # 倒数三拍，之后伴奏与输入按同一声卡时钟推进。
+            beat = bounded(req["beat"], .1, 4)
+            samples = voices.metronome(start, -start/speed, speed, beat, 0)
+            tracks["click"] = engine.Track(samples)
+        elif req.get("beat"):
             samples = voices.metronome(start, seconds, speed, float(req["beat"]), float(req["phase"]))
             tracks["click"] = engine.Track(samples, gain("click"))
         if not tracks:
@@ -131,7 +136,13 @@ class Playback:
                 raise ValueError("请先停止录音")
             tracks, seconds = self.prepare(req)
             start = bounded(req.get("seek", 0), 0., seconds)
-            self.player = engine.Player(tracks, seconds, start, device_preferences())
+            device = audio_config(req["device"]) if req["scene"]=="microphone" else None
+            keyboard = None
+            if req["scene"]=="keyboard":
+                keyboard = voices.keyboard(int(req["program"]), STATIC_DIR / "midi_tones", float(req["speed"]))
+            fx = insert_settings(settings(req["mix"])) if req["scene"]=="mix" else req.get("fx") if device else None
+            self.player = engine.Player(tracks, seconds, start, device_preferences(), device=device,
+                                        keyboard=keyboard, fx=fx)
             self.session = secrets.token_hex(12)
             self.heartbeat = time.monotonic()
             threading.Thread(target=self.watch, args=(self.session,), daemon=True).start()
@@ -142,7 +153,14 @@ class Playback:
         if action == "stop":
             self.close()
             return dict(running=False)
+        if action == "key":
+            self.player.engine.key(int(req["key"]), int(req["pitch"]), int(req["seq"]))
+            return dict(running=True)
         if action == "poll":
+            if self.player.insert and "mix" in req:
+                engine.monitor(self.player.engine, insert_settings(settings(req["mix"])))
+            if self.player.device and "fx" in req:
+                engine.monitor(self.player.engine, req["fx"])
             if "seek" in req:
                 self.player.seek(float(req["seek"]))
             if "gain" in req:
@@ -157,6 +175,8 @@ class Playback:
         else:
             raise ValueError("未知播放操作")
         result = self.player.status()
+        if self.player.device:
+            result["capture"] = self.player.capture()
         if not result["running"]:
             self.close()
         return result

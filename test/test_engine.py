@@ -150,6 +150,70 @@ class EngineTests(unittest.TestCase):
         # 排除起点的滤波边界，比较整段相位和幅度。
         np.testing.assert_allclose(result[544:], expected[64:], atol=.0004)
 
+    def test_live_pitch_and_dry_monitor(self):
+        for rate in (44100, 48000):
+            for hz in (130.81, 440., 880., 1760.):
+                wave = (.25*np.sin(2*np.pi*hz*np.arange(2048)/rate)).astype("float32")
+                self.assertAlmostEqual(engine.pitch(wave, rate), 69+12*np.log2(hz/440), delta=.2)
+        self.assertEqual(engine.pitch(wave*0, rate), 0)
+        core = engine.AudioEngine(rate, 8192, 2, 1, 0)
+        stream = engine.open_stream(core, "duplex", channels=(1,2))
+        stream.start()
+        np.testing.assert_array_equal(stream.block(2048, wave[:,None]), 0)
+        engine.monitor(core, dict(level=.5, wet=.5, ratio=4, threshold=-24))
+        self.assertGreater(abs(stream.block(2048, wave[:,None])).max(), .01)
+        tail = stream.block(2048, wave[:,None]*0)
+        self.assertGreater(abs(tail).max(), .001)
+        np.testing.assert_array_equal(core.samples[:4096], np.tile(wave,2))
+        np.testing.assert_array_equal(core.samples[4096:], 0)
+
+    def test_live_keyboard_release_and_stale_press(self):
+        for program in (-1,22):
+            core = engine.AudioEngine(48000, 24000)
+            core.keyboard(*voices.keyboard(program, STATIC_DIR / "midi_tones", 1))
+            stream = engine.open_stream(core, "output", channels=2)
+            stream.start()
+            core.key(1,69,1)
+            self.assertGreater(abs(stream.block(4096)).max(), .01)
+            core.key(1,0,3)
+            core.key(1,69,2)
+            stream.block(2048)
+            np.testing.assert_array_equal(stream.block(512),0)
+
+    def test_live_capture_incremental_and_final(self):
+        host = Playback(1.)
+        self.addCleanup(host.close)
+        device = dict(input=0,output=1,channel=1,rate=48000,block=512)
+        with patch("audio.engine.duplex_settings",return_value=dict(channels=(1,2),samplerate=48000)):
+            result = host.request(dict(action="play",scene="microphone",start=-.5,end=.5,beat=.5,device=device))
+        req = dict(action="poll",session=result["session"],fx=dict(level=.2))
+        wave = (.3*np.sin(2*np.pi*440*np.arange(48000)/48000)).astype("float32")[:,None]
+        host.player.stream.block(4352,wave[:4352])
+        first = host.request(req)["capture"]
+        self.assertEqual(first["start"],0)
+        self.assertAlmostEqual(first["frames"][0][1],69,delta=.1)
+        host.player.stream.block(43648,wave[4352:])
+        last = host.request(req)
+        self.assertFalse(last["running"])
+        self.assertEqual(last["capture"]["start"],4352)
+        self.assertEqual(last["capture"]["frames"][0][0],first["frames"][-1][0]+512)
+        self.assertIsNone(host.player)
+
+    def test_insert_mix_matches_stream_and_bypasses_backing(self):
+        dry = (.1*np.sin(2*np.pi*300*np.arange(24000)/48000)).astype("float32")
+        backing = np.full((24000,2), .03,dtype="float32")
+        config = recording.settings(dict(realtime=1, low=4, ratio=3, threshold=-30, wet=40, backing=0))
+        actual, scale = recording.mixdown(dry,backing,config)
+        self.assertEqual(scale,1)
+        self.assertGreater(abs(actual[:,0]-dry-.03).max(),.01)
+        tracks = recording.mix_tracks(dry,backing,config,live=True)
+        player = engine.Player(tracks,.5,0,{},fx=recording.insert_settings(config))
+        self.addCleanup(player.close)
+        result = np.vstack([player.stream.block(500) for _ in range(48)])
+        np.testing.assert_allclose(result,actual,atol=1e-6)
+        silent, _ = recording.mixdown(dry*0,backing,config)
+        np.testing.assert_array_equal(silent,backing)
+
     def test_watchdog_without_python_polling(self):
         core = engine.AudioEngine(8000, 100000)
         core.add(np.ones(100000, dtype=np.float32))

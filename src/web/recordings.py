@@ -168,6 +168,8 @@ class RecordingProject:
             raise ValueError("录音已停止，请重新开始。")
         cap = job["capture"]
         if req["action"] == "poll":
+            if not job["measuring"] and req.get("fx") and cap.engine is not None:
+                native_capture.engine.monitor(cap.engine, req["fx"])
             status = cap.poll()
             if status is not None:
                 return dict(running=True, **status)

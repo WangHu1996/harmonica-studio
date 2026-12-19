@@ -320,10 +320,20 @@ async function start(mode, from, until) {
     const lead = practicing ? 3*score.beat : Math.max(0, -notes[0].start);
     const end = mode === 'replay' && micMode() ? until ?? last.end : Math.max(chart.end, duration(notes));
     const offset = micMode() ? last?.micGrade.offset ?? micOffset(notes) : 0;
-    // 键盘实时触发和浏览器麦克风练习继续由同一 Web Audio 时钟驱动。
+    // 练习倒数、键盘和采集共用声卡时钟。浏览器后端保留原练习逻辑。
     let native = null;
     const saved = mode==='replay' && micMode() && last.saved && speed===1;
-    if (saved || mode==='reference' || (mode==='replay' && !micMode())) {
+    const device = mode==='record' && hardware.length ? hardwareConfig() : null;
+    const delay = device ? el('recDelay').valueAsNumber/1000 : 0;
+    if (practicing && (mode==='practice' || device)) {
+      const finish = end+(.45+Math.max(0,delay))*speed;
+      native = await NativeAudio.play({
+        scene:device?'microphone':'keyboard',start:-lead,end:finish,speed,offset:chart.start,
+        layer:el('backing').checked?'backing':'off',gains:{backing:Number(el('backingVolume').value)/100},
+        program:tone.program,preserve:!!device,beat:score.beat,device,fx:device?liveFx():null
+      },(finish+lead)/speed);
+      if (native) from = -lead;
+    } else if (saved || mode==='reference' || (mode==='replay' && !micMode())) {
       const begin = from ?? -lead;
       native = await NativeAudio.play({
         scene:saved?'take':'reference',start:begin,end,speed,offset:chart.start,
@@ -337,7 +347,7 @@ async function start(mode, from, until) {
       tone.synth || (micMode() && mode !== 'reference') ? null : bank(tone.program),
       el('backing').checked ? loadBacking(speed) : null
     ]);
-    if (mode === 'record') {
+    if (!native && mode === 'record') {
       status('正在连接麦克风，请允许访问…');
       microphone = await openMicrophone(audio);
     }
@@ -345,13 +355,15 @@ async function start(mode, from, until) {
             deadline:end+(practicing ? .45 : .06)*speed,
             nodes:[], held:new Map(), recorded:[], frame:null};
     clearJudgements();
-    if (native) {
+    if (native && !practicing) {
       game.frame = requestAnimationFrame(step);
       return;
     }
     if (backing) startBacking(game, backing);
     if (practicing) {
-      if (microphone) {
+      if (native && device) {
+        beginNativePractice(game,device.rate,delay);
+      } else if (microphone) {
         beginRecording(game, audio, microphone);
       } else {
         game.grading = {heads: Array(notes.length).fill(null), nextMiss: 0,
@@ -359,7 +371,7 @@ async function start(mode, from, until) {
         renderLiveScore(game.grading);
       }
       el('results').hidden = true;
-      for (let beat = 3; beat > 0; beat--) game.nodes.push(clickAt(game.start-beat*score.beat/speed, beat === 3));
+      if (!native) for (let beat = 3; beat > 0; beat--) game.nodes.push(clickAt(game.start-beat*score.beat/speed, beat === 3));
       canvas.focus({preventScroll:true});
     } else if (mode === 'replay' && micMode()) {
       const source = audio.createBufferSource();
@@ -411,7 +423,7 @@ function press(key, eventTime) {
   }
   const target = run.notes[hit] ?? sameKey ?? run.notes[0];
   const {pitch, label} = target;
-  const voice = startMidiVoice(audio, output, run.tone, run.sample, pitch, audio.currentTime, Infinity, 0, run.speed);
+  const voice = run.native ? run.native.key(key,pitch) : startMidiVoice(audio, output, run.tone, run.sample, pitch, audio.currentTime, Infinity, 0, run.speed);
   const played = {key, pitch, label, start:time, end:time, hit, hold:hit >= 0 && target.hold};
   run.recorded.push(played);
   run.held.set(key, {played, voice});
@@ -481,7 +493,7 @@ function step() {
       if (delta > tailWindows.at(-1)) judgeTail(game, held, 'Miss', '松键过晚');
     }
   }
-  if (time >= game.deadline || game.native?.finished) { stop(true); return; }
+  if (game.native ? game.native.finished : time >= game.deadline) { stop(true); return; }
   if (game.mode === 'replay' && micMode()) positionReplay(Math.max(game.from ?? 0,Math.min(time,game.end)));
   if (game.mode === 'practice' || game.mode === 'record') {
     const prompt = game.mode === 'record' ? '录音中 · 跟随金线吹奏' : '跟着落块按键';

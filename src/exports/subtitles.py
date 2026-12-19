@@ -1,4 +1,5 @@
 import math
+from core.timeline import Timeline
 import shutil
 import os
 import subprocess
@@ -296,20 +297,21 @@ def make_ass(data, lead, fade, layout=None):
     intro = data.get("intro_seconds", 0)
     if not math.isfinite(intro) or intro < 0:
         raise ValueError("The silent lead-in must be a finite, nonnegative duration.")
-    checked, prior = [], 0
+    clock = Timeline(intro=intro)
+    checked, prior = [], clock.subtitle(0)
     for i, n in enumerate(notes, 1):
-        # 先在成片音轨时间上舍入到百分秒并检查互不重叠，再对各音统一加片头静音。
-        a, b = round(n["start"] * 100), round(n["end"] * 100)
+        # 把片头和工程时间相加后仅做一次 ASS 百分秒舍入。
+        a, b = clock.subtitle(n["start"]), clock.subtitle(n["end"])
         if a < prior or b <= a:
             raise ValueError(f"Check note {i}: invalid, overlapping or sub-centisecond interval.")
         label = str(n["label"])
         if not label or any(x in label for x in "{}\\\r\n"):
             raise ValueError(f"Check note {i}: use a plain text label.")
-        checked.append((a + round(intro * 100), b + round(intro * 100), label,
+        checked.append((a, b, label,
                         n["phrase"], n.get("beats", 1), n.get("beat_start")))
         prior = b
     groups = [list(group) for _, group in groupby(checked, key=lambda n: n[3])]
-    total = round(data["duration"] * 100) + round(intro * 100)
+    total = clock.subtitle(data["duration"])
     if checked[-1][1] > total:
         raise ValueError("Last note ends after the backing track.")
     # 行调度共用；所有音符都交给 compact_ass 排版。
@@ -408,6 +410,9 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
     output = output.resolve()
     width, height = (int(v) for v in str(size).lower().split("x"))
     rate = int(fps)
+    clock = Timeline(fps=rate, intro=intro)
+    count = clock.frames(duration)
+    length = clock.origin + clock.sample(duration)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         _stage_ass(ass, work)
         if alpha or preview or png:
@@ -423,7 +428,7 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
                 _run_with_progress([ffmpeg(), "-v", "error", "-nostdin", "-y", *source,
                                     "-filter_complex", graph, "-map", "[out]",
                                     "-c:v", "png", "-pix_fmt", "rgba", "-compression_level", "3",
-                                    "-start_number", "0", "-t", f"{duration+intro:.6f}",
+                                    "-start_number", "0", "-frames:v", str(count),
                                     str(frames / "score_alpha_%05d.png")],
                                    duration + intro, progress, work)
                 dest = Path(output)
@@ -437,7 +442,7 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
             target = "alpha.webm" if preview else "alpha.mov"
             _run_with_progress([ffmpeg(), "-v", "error", "-nostdin", "-y", *source,
                                 "-filter_complex", graph, "-map", "[out]", *encoder, "-an",
-                                "-t", f"{duration+intro:.6f}", target],
+                                "-frames:v", str(count), target],
                                duration + intro, progress, work)
             (Path(work) / target).replace(output)
             return
@@ -456,16 +461,18 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
                 filters = f"scale={width}:{height},setsar=1,format=yuv420p,{ASS_FILTER}"
             else:
                 filters = _fit_chain(fit, width, height) + f",format=yuv420p,{ASS_FILTER}"
-            picture = ["-loop", "1", "-framerate", "30", "-i", str(source.resolve())]
+            picture = ["-loop", "1", "-framerate", str(rate), "-i", str(source.resolve())]
         else:
             picture = ["-f", "lavfi", "-i", f"color=c=0x192631:s={width}x{height}:r={rate}"]
             filters = ASS_FILTER
-        # 片头静音通过移动音频时间戳并从零补齐来实现；视频总长同时加上 intro，音画使用同一偏移。
-        delay = ["-af", f"asetpts=PTS-STARTPTS+{intro:.6f}/TB,aresample=first_pts=0"] if intro else []
+        # 在 libass 之前统一帧率，防止低帧率背景限制字幕刷新。
+        filters = f"setpts=PTS-STARTPTS,fps={rate}," + filters
+        delay = ["-af", f"aresample={clock.rate},asetpts=N/SR/TB,adelay={clock.origin}S:all=1,"
+                        f"apad=whole_len={length},atrim=end_sample={length}"]
         _run_with_progress([ffmpeg(), "-v", "error", "-nostdin", "-y", *picture, "-i", "backing.wav",
                             "-map", "0:v:0", "-map", "1:a:0", "-vf", filters,
                             "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
-                            *delay, "-c:a", "aac", "-b:a", "256k", "-t", f"{duration+intro:.6f}",
+                            *delay, "-c:a", "aac", "-b:a", "256k", "-t", f"{count/rate:.9f}",
                             "-movflags", "+faststart", "complete.mp4"],
                            duration + intro, progress, work)
         # 只有 FFmpeg 完整退出才替换目标视频；渲染中的半成品位于临时目录。

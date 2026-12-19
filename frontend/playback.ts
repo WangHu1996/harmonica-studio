@@ -1,7 +1,8 @@
 // 三个页面共享的本地传输控制。只传乐谱事件和控制值，不向服务上传整曲 PCM。
 namespace NativeAudio {
   type Params = Record<string, unknown>;
-  type Reply = { session?: string; running: boolean; position?: number; overruns?: number };
+  type Reply = { session?: string; running: boolean; position?: number; overruns?: number; capture?: Capture };
+  type Capture = {pcm:string; start:number; rate:number; frames:[number,number|null,number][]};
   type Send = (body: Params) => Promise<Reply>;
   let send: Send;
   let current: Transport | null = null;
@@ -31,6 +32,19 @@ namespace NativeAudio {
   export class Transport {
     private clock: Timeline.PlaybackClock;
     private timer = 0;
+    private sequence = 0;
+    capture?: (chunk:Capture)=>void;
+    monitor?: ()=>Params;
+    // 键盘事件立即发送，不等 50 ms 的进度轮询。
+    key(key:number,pitch:number) {
+      const emit = (note:number) => {
+        if (this.done) return;
+        void send({action:"key",session:this.session,key,pitch:note,seq:++this.sequence})
+          .catch(error=>{ console.warn(error); this.stop(); });
+      };
+      emit(pitch);
+      return {release:()=>emit(0)};
+    }
     private seekId = 0;
     private done = false;
     private control: Params = {};
@@ -43,6 +57,7 @@ namespace NativeAudio {
     get finished() { return this.done; }
     // 视觉时钟可能领先最后一个输出缓冲。等声卡确认结束再让页面停止或循环。
     read() { return this.done ? this.end : Math.min(this.end, this.clock.read(performance.now())); }
+    mix(values: Params) { this.control.mix = values; }
     gains(values: Params) { this.control.gain = values; }
     seek(time: number) {
       this.clock = new Timeline.PlaybackClock(time, performance.now());
@@ -55,8 +70,10 @@ namespace NativeAudio {
       const changes = this.control;
       this.control = {};
       try {
+        if (this.monitor) changes.fx = this.monitor();
         const status = await send({action:"poll", session:this.session, ...changes});
         if (this.done) return;
+        if (status.capture) this.capture?.(status.capture);
         if (!status.running) { this.done = true; return; }
         if (id === this.seekId && changes.seek === undefined && status.position !== undefined)
           this.clock.sync(status.position, performance.now());
