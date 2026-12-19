@@ -13,7 +13,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from core.project import read_project, source_dir
 
-from .subtitles import SCORE_FONT, score_typeface, value_marks
+from .fonts import SCORE_FONT, score_typeface
+from .subtitles import value_marks
 
 PAGE = (1240, 1754)          # A4 at 150 dpi
 MARGIN = 84

@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from core import commands, media, project, store, workflow
-from exports.subtitles import DEFAULT_SCORE_FONT, available_score_fonts
+from exports.fonts import DEFAULT_SCORE_FONT, available_score_fonts
 
 from .local_web import STATIC_DIR, LocalHandler
 
@@ -32,7 +32,8 @@ PICKERS = {
 EXPORTS = {"sheet", "sheet_png", "video", "record", "alpha"}
 JOBS = EXPORTS | {"midi", "csv", "preview", "export"}
 APP_ROOT = Path(__file__).resolve().parents[2]
-RESOURCE_ROOT = Path(r"E:\wanghu\harmonica\harmonica-resource")
+# 可选：素材库放在仓库之外时用 HARMONICA_RESOURCE_ROOT 指定；默认使用仓库根（与相对路径的歌曲目录一致）。
+RESOURCE_ROOT = Path(os.environ.get("HARMONICA_RESOURCE_ROOT") or APP_ROOT).expanduser()
 DEFAULT_SETTINGS = dict(style="默认", font_size=60, size="1920x1080", fps=30, fit="cover",
                         badge=True, channel="png", score_font=DEFAULT_SCORE_FONT)
 

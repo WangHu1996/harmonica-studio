@@ -131,7 +131,7 @@ class StudioExportTests(unittest.TestCase):
             self.assertIn(f"Style: Notes,{score_typeface(key)[0]},", ass)
 
     def test_bundled_liberation_bold_is_available_outside_windows(self):
-        with patch.object(subtitles, "os", SimpleNamespace(name="posix")):
+        with patch("exports.fonts.os", SimpleNamespace(name="posix")):
             self.assertEqual(available_score_fonts()["liberation"], "Liberation Sans Bold")
             family, path = score_typeface("liberation")
             self.assertEqual(font(60, path).getname(), (family, "Bold"))

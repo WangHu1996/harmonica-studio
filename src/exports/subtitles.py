@@ -1,38 +1,24 @@
+"""双行简谱的 ASS 字幕生成：时间轴事件、行调度、时值记号与常驻角标。
+
+这里只负责字幕文本（make_ass / badge_event）；成片与透明通道的 FFmpeg 命令
+由 exports.render 提供，字体清单在 exports.fonts。
+"""
 import math
 from core.timeline import Timeline
 import shutil
-import os
 import subprocess
 import tempfile
 from itertools import groupby
 from fractions import Fraction
 from pathlib import Path
 
-from core.ffmpeg import NO_WINDOW, ffmpeg
+from core.ffmpeg import NO_WINDOW
 
 
-FONT_DIR = Path(__file__).with_name("fonts")
-SCORE_FONT = FONT_DIR / "NotoSansCJKsc-Regular.otf"
-WINDOWS_FONTS = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts"
-SCORE_FONTS = {
-    "arial": ("Arial 粗体（旧版）", "Arial", WINDOWS_FONTS / "arialbd.ttf"),
-    "yahei": ("微软雅黑粗体", "Microsoft YaHei", WINDOWS_FONTS / "msyhbd.ttc"),
-    "liberation": ("Liberation Sans Bold", "Liberation Sans", FONT_DIR / "LiberationSans-Bold.ttf"),
-    "noto": ("Noto Sans CJK SC", "Noto Sans CJK SC", SCORE_FONT),
-}
-DEFAULT_SCORE_FONT = "arial" if os.name == "nt" and SCORE_FONTS["arial"][2].is_file() else "noto"
+from .fonts import (DEFAULT_SCORE_FONT, SCORE_FONT, SCORE_FONTS,
+                   available_score_fonts, score_typeface)
+
 ASS_FILTER = "ass=score.ass:fontsdir=fonts"
-
-
-def available_score_fonts():
-    return {key: label for key, (label, _, path) in SCORE_FONTS.items()
-            if (path.parent == FONT_DIR or os.name == "nt") and path.is_file()}
-
-
-def score_typeface(key):
-    """返回 libass 字体族和打印简谱用的字体文件。"""
-    _, family, path = SCORE_FONTS[key if key in available_score_fonts() else "noto"]
-    return family, path
 
 
 # ASS 的逻辑画布是 1920×1080；下面的字幕坐标、描边宽度与字号都以这套坐标为基准。
@@ -320,75 +306,9 @@ def make_ass(data, lead, fade, layout=None):
     return compact_ass(groups, schedule, data, settings)
 
 
-FIT_ALIASES = {"铺满（裁切）": "cover", "铺满": "cover", "完整（黑边）": "contain",
-               "完整": "contain", "拉伸": "stretch", "模糊铺底": "blur", "模糊": "blur",
-               "平铺": "tile"}
-
-
-def _fit_name(fit):
-    text = (fit or "cover").strip()
-    return FIT_ALIASES.get(text, text.lower())
-
-
-def _fit_chain(fit, width, height):
-    """Background fitting: contain / cover / stretch / blur."""
-    fit = _fit_name(fit)
-    if fit == "stretch":
-        return f"scale={width}:{height},setsar=1"
-    if fit == "cover":
-        return (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},setsar=1")
-    if fit == "blur":
-        return (f"split=2[bg0][fg0];"
-                f"[bg0]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},gblur=sigma=24[bg];"
-                f"[fg0]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
-                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
-    return (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
-
-
-def _tile_image(source, width, height, work):
-    """平铺：把图片缩到半幅，重复 2×2 铺满画布，输出一张临时 PNG。"""
-    from PIL import Image
-    half = (max(2, width // 2), max(2, height // 2))
-    tile = Image.open(source).convert("RGB").resize(half)
-    canvas = Image.new("RGB", (width, height))
-    for y in (0, half[1]):
-        for x in (0, half[0]):
-            canvas.paste(tile, (x, y))
-    target = Path(work) / "tiled.png"
-    canvas.save(target)
-    return target
-
-
-def _run_with_progress(cmd, total, progress, cwd):
-    """Run ffmpeg and report real progress from -progress pipe:1."""
-    if progress is None:
-        subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.DEVNULL, **NO_WINDOW)
-        return
-    full = cmd[:5] + ["-progress", "pipe:1", "-nostats"] + cmd[5:]
-    proc = subprocess.Popen(full, cwd=cwd,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            **NO_WINDOW)
-    for line in proc.stdout:
-        key, _, value = line.strip().partition("=")
-        if key in ("out_time_us", "out_time_ms") and total:
-            try:
-                done = int(value) / 1e6
-            except ValueError:
-                continue
-            progress(min(1.0, max(0.0, done / total)))
-        elif key == "out_time" and total:
-            try:
-                hours, minutes, seconds = value.split(":")
-                done = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-            except ValueError:
-                continue
-            progress(min(1.0, max(0.0, done / total)))
-    error = proc.stderr.read()
-    if proc.wait() != 0:
-        raise RuntimeError(f"FFmpeg 渲染失败：{error[-400:]}")
+from .render import (ASS_FILTER, RenderSpec, decode_audio, fit_chain as _fit_chain,
+                     fit_name as _fit_name, opaque_command, run_with_progress as _run_with_progress,
+                     score_channel_command, still_command, tile_image as _tile_image)
 
 
 def _stage_ass(ass, work):
@@ -408,72 +328,26 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
           fit="cover", progress=None):
     """Burn the score. alpha/preview renders a transparent score-only channel; otherwise an opaque MP4."""
     output = output.resolve()
-    width, height = (int(v) for v in str(size).lower().split("x"))
-    rate = int(fps)
-    clock = Timeline(fps=rate, intro=intro)
-    count = clock.frames(duration)
-    length = clock.origin + clock.sample(duration)
+    spec = RenderSpec.from_args(size=size, fps=fps, duration=duration, intro=intro, fit=fit)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         _stage_ass(ass, work)
         if alpha or preview or png:
-            # 纯谱子通道：透明画布上只画字，不混音；母版用 ProRes 4444，预览用 VP9。
-            # libass 在透明画布上只写 RGB、不写 alpha；先画在黑底上，再用亮度做遮罩得到真正的 alpha。
-            source = ["-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={rate}"]
-            graph = (f"[0:v]{ASS_FILTER},split[base][matte];"
-                     "[matte]format=gray,lutyuv=y='min(val*4,255)'[alpha];"
-                     "[base][alpha]alphamerge[out]")
             if png:
-                frames = Path(work) / "frames"
-                frames.mkdir()
-                _run_with_progress([ffmpeg(), "-v", "error", "-nostdin", "-y", *source,
-                                    "-filter_complex", graph, "-map", "[out]",
-                                    "-c:v", "png", "-pix_fmt", "rgba", "-compression_level", "3",
-                                    "-start_number", "0", "-frames:v", str(count),
-                                    str(frames / "score_alpha_%05d.png")],
-                                   duration + intro, progress, work)
+                (Path(work) / "frames").mkdir()
+            _run_with_progress(score_channel_command(work, spec, png=png, preview=preview),
+                               duration + intro, progress, work)
+            if png:
                 dest = Path(output)
                 if dest.exists():
                     shutil.rmtree(dest)
-                shutil.move(str(frames), str(dest))
-                return
-            encoder = (["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-crf", "32", "-b:v", "0",
-                        "-auto-alt-ref", "0"] if preview else
-                       ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"])
-            target = "alpha.webm" if preview else "alpha.mov"
-            _run_with_progress([ffmpeg(), "-v", "error", "-nostdin", "-y", *source,
-                                "-filter_complex", graph, "-map", "[out]", *encoder, "-an",
-                                "-frames:v", str(count), target],
-                               duration + intro, progress, work)
-            (Path(work) / target).replace(output)
-            return
-        # 先将成片音轨解码为临时 WAV；部分 MP3 末尾的标签会被旧版 FFmpeg 当作坏包，分开解码和封装更稳妥。
-        subprocess.run([ffmpeg(), "-v", "error", "-nostdin", "-y", "-i", str(backing.resolve()),
-                        "-map", "0:a:0", "-map_metadata", "-1", "-c:a", "pcm_f32le", "backing.wav"],
-                       cwd=work, check=True, **NO_WINDOW)
-        if background_video:
-            # 动态背景：循环播放素材，缩放补边后与字幕合成。
-            picture = ["-stream_loop", "-1", "-i", str(Path(background_video).resolve())]
-            filters = _fit_chain(fit, width, height) + f",format=yuv420p,{ASS_FILTER}"
-        elif background:
-            source = background
-            if _fit_name(fit) == "tile":
-                source = _tile_image(background, width, height, work)
-                filters = f"scale={width}:{height},setsar=1,format=yuv420p,{ASS_FILTER}"
+                shutil.move(str(Path(work) / "frames"), str(dest))
             else:
-                filters = _fit_chain(fit, width, height) + f",format=yuv420p,{ASS_FILTER}"
-            picture = ["-loop", "1", "-framerate", str(rate), "-i", str(source.resolve())]
-        else:
-            picture = ["-f", "lavfi", "-i", f"color=c=0x192631:s={width}x{height}:r={rate}"]
-            filters = ASS_FILTER
-        # 在 libass 之前统一帧率，防止低帧率背景限制字幕刷新。
-        filters = f"setpts=PTS-STARTPTS,fps={rate}," + filters
-        delay = ["-af", f"aresample={clock.rate},asetpts=N/SR/TB,adelay={clock.origin}S:all=1,"
-                        f"apad=whole_len={length},atrim=end_sample={length}"]
-        _run_with_progress([ffmpeg(), "-v", "error", "-nostdin", "-y", *picture, "-i", "backing.wav",
-                            "-map", "0:v:0", "-map", "1:a:0", "-vf", filters,
-                            "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
-                            *delay, "-c:a", "aac", "-b:a", "256k", "-t", f"{count/rate:.9f}",
-                            "-movflags", "+faststart", "complete.mp4"],
+                target = "alpha.webm" if preview else "alpha.mov"
+                (Path(work) / target).replace(output)
+            return
+        decode_audio(backing, work)
+        _run_with_progress(opaque_command(work, spec, background=background,
+                                          background_video=background_video),
                            duration + intro, progress, work)
         # 只有 FFmpeg 完整退出才替换目标视频；渲染中的半成品位于临时目录。
         (Path(work) / "complete.mp4").replace(output)
@@ -482,27 +356,13 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
 def preview(ass, output, time, background=None, background_video=None, size="1920x1080",
             fit="cover"):
     """Render one frame of the score for a quick look at the current style."""
-    width, height = (int(v) for v in str(size).lower().split("x"))
     output = output.resolve()
+    spec = RenderSpec.from_args(size=size, fps=30, duration=0., intro=0., fit=fit)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         _stage_ass(ass, work)
-        if background_video:
-            source = ["-ss", f"{time:.3f}", "-copyts", "-i", str(Path(background_video).resolve())]
-            filters = _fit_chain(fit, width, height) + f",{ASS_FILTER}"
-        elif background:
-            picture = background
-            if _fit_name(fit) == "tile":
-                picture = _tile_image(background, width, height, work)
-                filters = f"scale={width}:{height},setsar=1,{ASS_FILTER}"
-            else:
-                filters = _fit_chain(fit, width, height) + f",{ASS_FILTER}"
-            source = ["-itsoffset", f"{time:.3f}", "-loop", "1", "-framerate", "30", "-i",
-                      str(picture.resolve())]
-        else:
-            source = ["-itsoffset", f"{time:.3f}", "-f", "lavfi", "-i", f"color=c=0x192631:s={size}:r=30"]
-            filters = ASS_FILTER
-        subprocess.run([ffmpeg(), "-v", "error", "-nostdin", "-y", *source, "-vf", filters,
-                        "-frames:v", "1", "preview.png"], cwd=work, check=True, **NO_WINDOW)
+        subprocess.run(still_command(work, spec, time=time, background=background,
+                                     background_video=background_video),
+                       cwd=work, check=True, **NO_WINDOW)
         (Path(work) / "preview.png").replace(output)
 
 
