@@ -224,3 +224,23 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(core.status()["expired"])
         self.assertFalse(stream.active)
 
+
+class OutputSettingsTests(unittest.TestCase):
+    def test_playback_uses_system_default_output(self):
+        """试听不看正式录音保存的输出设备；它与浏览器一样走系统默认输出。"""
+        import sounddevice as sd
+        devices = [dict(index=0, name="Speakers", max_output_channels=2, default_samplerate=44100., hostapi=0),
+                   dict(index=1, name="Speakers", max_output_channels=2, default_samplerate=48000., hostapi=1),
+                   dict(index=2, name="Interface", max_output_channels=2, default_samplerate=44100., hostapi=1)]
+        apis = [dict(name="MME", default_output_device=0), dict(name="Windows WASAPI", default_output_device=1)]
+        profile = {"selected": {"outputName": "Interface", "api": "Windows WASAPI", "rate": 44100, "block": 256}}
+
+        def query(device=None, kind=None):
+            return devices[1] if kind == "output" else devices
+
+        with patch.object(sd, "query_devices", side_effect=query), \
+                patch.object(sd, "query_hostapis", return_value=apis), \
+                patch.object(sd, "WasapiSettings", lambda **kw: None):
+            cfg = engine.output_settings(profile)
+        self.assertEqual((cfg["device"], cfg["samplerate"], cfg["blocksize"]), (1, 48000, 512))
+

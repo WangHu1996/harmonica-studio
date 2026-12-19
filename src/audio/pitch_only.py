@@ -6,6 +6,11 @@ import numpy as np
 from .pcm import ANALYSIS_RATE as RATE, decode
 from .alignment import audio_features, mapping, pitch_shift, transpose
 
+try:
+    from ._harmonica_native import salience as _native_salience, note_times as _native_note_times
+except ImportError:
+    _native_salience = _native_note_times = None
+
 
 # 本模块逐音分析用 160 个采样点一帧（10 毫秒）；列 k 对应 MIDI 音高 BASE+k。
 HOP = 160
@@ -125,7 +130,7 @@ def instrumental_intro(original, backing, offset):
     return max(0., round(start / RATE + edge * .1 - .08, 2))
 
 
-def salience(x, backing, offset):
+def _salience_numpy(x, backing, offset):
     # 已知共底轨偏移时，先在频域估计伴奏增益并削弱共同成分；单轨或不同录音直接取原曲频谱。
     size, nfft = 1536, 4096
     def frames(audio):
@@ -173,6 +178,15 @@ def salience(x, backing, offset):
     return np.concatenate(ps), np.concatenate(es), np.concatenate(fs)
 
 
+def salience(x, backing, offset):
+    if _native_salience is None:
+        return _salience_numpy(x, backing, offset)
+    backing_arg = None if backing is None or offset is None else np.ascontiguousarray(backing, dtype=np.float32)
+    return _native_salience(np.ascontiguousarray(x, dtype=np.float32), backing_arg,
+                            None if offset is None else int(offset))
+
+
+
 # 返回滑动窗口最大值所在的原数组下标。分块前缀/后缀最大值可避免为每种候选音长重扫整段。
 def rolling_best(values, width):
     """Argmax in [i-width+1, i], using maxima of adjacent fixed-width blocks."""
@@ -198,16 +212,14 @@ def note_times(notes, features, energy, flux, shift=0, anchors=(), mixed_track=F
     top = np.maximum(features.max(1), 1e-4)
     if mixed_track:
         # 混音里低音可能盖过高音旋律，以预测音区的局部峰值辅助归一化，同时保留全频峰值的下限。
-        keys = [n["pitch"] + shift - BASE for n in notes]
-        low, high = max(0, min(keys) - 2), min(features.shape[1], max(keys) + 3)
+        columns = [n["pitch"] + shift - BASE for n in notes]
+        low, high = max(0, min(columns) - 2), min(features.shape[1], max(columns) + 3)
         if low < high:
             top = np.maximum(.25 * top, features[:, low:high].max(1))
     rel = np.clip(features / top[:, None], 0, 1)
     smooth = np.convolve(np.log1p(energy), np.ones(4) / 4, mode="same")
     rise = np.interp(index + 4, index[:-1], smooth) - np.interp(index - 4, index[:-1], smooth)
     attack = 2.4 * np.clip(rise, -.6, 1.6) + 1.4 * np.clip(np.r_[flux, 0] / max(.02, np.percentile(flux, 90)), 0, 2)
-    parents = []
-    prev = np.zeros(count + 1)
     fixed = {}
     previous = (0, -1)
     # 锚点给的是从 1 开始的谱音序号和原曲秒数；换成 10 毫秒帧号后固定该音的起点。
@@ -218,10 +230,30 @@ def note_times(notes, features, energy, flux, shift=0, anchors=(), mixed_track=F
             raise ValueError("Supply increasing pairs of 1-based note numbers and original seconds.")
         fixed[number] = t
         previous = number, t
-    for number, note in enumerate(notes, 1):
+    keys = []
+    for note in notes:
         k = note["pitch"] + shift - BASE
         if not 1 <= k < rel.shape[1] - 1:
             raise ValueError(f"Pitch outside supported melody range: {note['pitch']}")
+        keys.append(k)
+    if _native_note_times is not None:
+        frames = np.full(len(notes), -1, dtype=np.int64)
+        for number, frame in fixed.items():
+            frames[number - 1] = frame
+        rows = _native_note_times(np.ascontiguousarray(rel, dtype=np.float64),
+                                  np.ascontiguousarray(loud, dtype=np.float64),
+                                  np.ascontiguousarray(attack, dtype=np.float64),
+                                  np.asarray(keys, dtype=np.int64), float(earliest), frames)
+        return [(float(row[0]), float(row[1]), round(float(row[2]), 3)) for row in rows]
+    return _note_times_numpy(rel, loud, attack, keys, fixed, earliest, count)
+
+
+def _note_times_numpy(rel, loud, attack, keys, fixed, earliest, count):
+    """NumPy 版本；扩展不可用时回退，也用于与 C++ 结果对照。"""
+    index = np.arange(count + 1)
+    parents = []
+    prev = np.zeros(count + 1)
+    for number, k in enumerate(keys, 1):
         match = np.maximum(rel[:, k], .60 * np.maximum(rel[:, k - 1], rel[:, k + 1]))
         for alt in (k - 12, k + 12):
             if 0 <= alt < rel.shape[1]:
@@ -264,9 +296,9 @@ def note_times(notes, features, energy, flux, shift=0, anchors=(), mixed_track=F
         raise ValueError("The recording is too short for the supplied note sequence.")
     result = []
     # 从最佳终点倒推每个音的起止；strength 取该区间内目标音高的平均相对得分。
-    for note, (starts, last) in zip(reversed(notes), reversed(parents)):
+    for k, (starts, last) in zip(reversed(keys), reversed(parents)):
         start = starts[end]
-        strength = rel[start:end, note["pitch"] + shift - BASE].mean()
+        strength = rel[start:end, k].mean()
         result.append((start * STEP, end * STEP, round(float(strength), 3)))
         end = last[start]
     return result[::-1]

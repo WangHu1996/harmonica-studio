@@ -50,28 +50,23 @@ class Track:
         engine.add(pcm, self.gain, self.rate*self.speed/rate, self.offset*self.rate)
 
 
-def output_settings(profile):
-    """设备序号会随热插拔改变，用已保存的驱动和设备名匹配，未设置则沿用系统默认。"""
+def output_settings(profile=None):
+    """试听始终用系统默认输出设备，与浏览器一致；正式录音与麦克风练习才使用保存的输入输出。"""
     import sounddevice as sd
 
-    saved = profile.get("selected", {})
     devices = sd.query_devices()
     apis = sd.query_hostapis()
-    device = next((d for d in devices if d["max_output_channels"] and d["name"] == saved.get("outputName")
-                   and apis[d["hostapi"]]["name"] == saved.get("api")), None)
-    if device is None:
-        device = sd.query_devices(kind="output")
-        # Windows 的 MME 默认值常有较大的输出延迟。仅在名称匹配时改用同一设备的 WASAPI。
-        for api in apis:
-            index = api["default_output_device"]
-            if api["name"] == "Windows WASAPI" and index >= 0 and devices[index]["name"].startswith(device["name"]):
-                device = devices[index]
-                break
-        saved = {}
+    device = sd.query_devices(kind="output")
+    # Windows 的 MME 默认值常有较大的输出延迟。仅在名称匹配时改用同一设备的 WASAPI。
+    for api in apis:
+        index = api["default_output_device"]
+        if api["name"] == "Windows WASAPI" and index >= 0 and devices[index]["name"].startswith(device["name"]):
+            device = devices[index]
+            break
     wasapi = apis[device["hostapi"]]["name"] == "Windows WASAPI"
     return dict(device=device["index"], channels=min(2, device["max_output_channels"]), latency="low",
-                samplerate=int(saved.get("rate", device["default_samplerate"])),
-                blocksize=int(saved.get("block", 512)), extra_settings=sd.WasapiSettings(auto_convert=True) if wasapi else None)
+                samplerate=int(device["default_samplerate"]), blocksize=512,
+                extra_settings=sd.WasapiSettings(auto_convert=True) if wasapi else None)
 
 
 def duplex_settings(device):

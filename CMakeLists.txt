@@ -11,7 +11,7 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
                 COMMAND_ERROR_IS_FATAL ANY)
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(_harmonica_native native/meter.cpp native/engine.cpp)
+pybind11_add_module(_harmonica_native native/meter.cpp native/engine.cpp native/analyze.cpp)
 target_compile_features(_harmonica_native PRIVATE cxx_std_20)
 set_target_properties(_harmonica_native PROPERTIES CXX_EXTENSIONS OFF)
 if(MSVC)

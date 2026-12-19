@@ -132,9 +132,10 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
     <details id="hardware"><summary>声卡与延迟校准</summary>
       <div class="bar"><label>输入 <select id="recInput"></select></label>
         <label>通道 <select id="recChannel"></select></label><button id="recRefresh">刷新设备</button></div>
-      <div class="bar"><label>输出 <select id="recOutput"></select></label>
+      <div class="bar"><label title="录音时的伴奏和倒数提示音从该设备播放；选你正在戴的耳机/音箱，与输入同一驱动即可，可以是不同设备">输出 <select id="recOutput"></select></label>
         <label>采样率 <select id="recRate"><option>48000</option><option>44100</option></select> Hz</label>
         <label>缓冲 <select id="recBlock"><option>128</option><option>256</option><option selected>512</option><option>1024</option></select> 帧</label></div>
+      <p class="muted">「输出」决定录音时伴奏与提示鼓点从哪台设备播放。如果戴着连在声卡上的耳机，选该声卡；如果耳机/音箱插在电脑上，选电脑的扬声器。正式录音时还需勾选「播放伴奏」。若听不到倒数和伴奏，请先检查这里。</p>
       <div class="bar"><label>延迟补偿 <input id="recDelay" type="number" min="-500" max="500" step="0.1" value="0"> ms</label>
         <button id="measureDelay">播放扫频并测延迟</button></div>
       <p class="muted">测量时将麦克风靠近扬声器或耳机，回录三次短扫频。正值将录音提前。正式录音用原速，保存为 32 位浮点 WAV。</p>

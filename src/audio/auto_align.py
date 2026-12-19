@@ -6,6 +6,11 @@ from scipy.ndimage import maximum_filter1d, uniform_filter1d
 from .features import beat_grid, difference_audio, model_features
 from .pitch_only import BASE, STEP
 
+try:
+    from ._harmonica_native import path as _native_path
+except ImportError:
+    _native_path = None
+
 
 # onsets 的一行对应 10 毫秒。返回递增的整数帧号，让后续算法只在候选起音处比较整份谱。
 def _candidates(onsets, beat, phase, regular):
@@ -26,6 +31,16 @@ def _candidates(onsets, beat, phase, regular):
 
 
 def _path(emission, holds, ticks, keys, shifts, trace=False):
+    if _native_path is not None:
+        return _native_path(np.ascontiguousarray(emission, dtype=np.float64),
+                            np.ascontiguousarray(holds, dtype=np.float64),
+                            np.ascontiguousarray(ticks, dtype=np.int64),
+                            np.ascontiguousarray(keys, dtype=np.int64),
+                            np.ascontiguousarray(shifts, dtype=np.int64), bool(trace))
+    return _path_numpy(emission, holds, ticks, keys, shifts, trace)
+
+
+def _path_numpy(emission, holds, ticks, keys, shifts, trace=False):
     """Maximise ordered note attacks; allow rests of any length between phrases."""
     candidates = np.arange(len(ticks))
     # prev 的行是候选时刻，列是整谱移调方案；每轮迭代消费一个谱音，强制保持原谱音序。

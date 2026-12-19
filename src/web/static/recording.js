@@ -184,7 +184,9 @@ function updateChannels() {
   if (!input) return;
   const outputs = hardware.filter(d => d.api===input.api && d.outputs);
   const model = input.name.match(/\((.+)\)$/)?.[1];
-  const defaultOut = outputs.find(d => model && d.name.endsWith('('+model+')')) || outputs.find(d => d.default_out);
+  // 录音时的伴奏和倒数提示音从「输出」播放；默认跟随系统默认输出设备（通常就是耳机/音箱），
+  // 没有可用的默认输出时再退回同型号声卡。
+  const defaultOut = outputs.find(d => d.default_out) || outputs.find(d => model && d.name.endsWith('('+model+')')) || outputs[0];
   el('recOutput').replaceChildren(...deviceOptions(outputs,defaultOut));
   el('recChannel').replaceChildren(...Array.from({length:input.inputs},(_,i)=>new Option(i+1,i+1)));
   el('recRate').value = input.rate===44100 ? 44100 : 48000;
@@ -209,7 +211,13 @@ async function findDevices() {
     el('recInput').value = match.id;
     updateChannels();
     const outputDevice = devices.find(d => d.api===match.api && d.outputs && d.name===saved.outputName);
-    if (outputDevice) el('recOutput').value = outputDevice.id;
+    // 旧版本会自动选同型号接口的输出；若那台不是系统默认输出（通常才是用户实际在听的耳机/音箱），
+    // 保留新的默认输出，避免录音时听不到伴奏和提示音。
+    const model = match.name.match(/\((.+)\)$/)?.[1];
+    const sameModel = outputDevice && model && outputDevice.name.endsWith('('+model+')');
+    const systemOut = devices.find(d => d.api===match.api && d.outputs && d.default_out);
+    if (outputDevice && !(sameModel && systemOut && systemOut.id !== outputDevice.id))
+      el('recOutput').value = outputDevice.id;
     el('recChannel').value = Math.min(match.inputs,saved.channel);
     el('recRate').value = saved.rate;
     el('recBlock').value = saved.block;
