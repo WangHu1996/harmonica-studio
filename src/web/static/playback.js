@@ -29,13 +29,41 @@ var NativeAudio;
     function enabled() { return configured && selector.value === "native"; }
     NativeAudio.enabled = enabled;
     class Transport {
+        schedule() {
+            this.timer = window.setTimeout(() => this.inFlight = this.poll(), 50);
+        }
+        async finish() {
+            if (this.done || this.finishing)
+                return;
+            this.finishing = true;
+            clearTimeout(this.timer);
+            // 先消费在途响应，再让后端停止采集并返回最后一块，避免重叠或漏帧。
+            await this.inFlight;
+            if (this.done)
+                return;
+            try {
+                const last = await send({ action: "finish", session: this.session });
+                if (last.capture)
+                    this.capture?.(last.capture);
+                this.done = true;
+            }
+            catch (error) {
+                this.stop();
+                throw error;
+            }
+        }
         // 键盘事件立即发送，不等 50 ms 的进度轮询。
         key(key, pitch) {
             const emit = (note) => {
                 if (this.done)
                     return;
-                void send({ action: "key", session: this.session, key, pitch: note, seq: ++this.sequence })
-                    .catch(error => { console.warn(error); this.stop(); });
+                // 同一个键的请求按顺序发出，不同键互不等待，避免松键抢在按键之前被处理。
+                const seq = ++this.sequence;
+                const request = (this.keyRequests.get(key) ?? Promise.resolve()).then(async () => {
+                    if (!this.done)
+                        await send({ action: "key", session: this.session, key, pitch: note, seq });
+                }).catch(error => { console.warn(error); this.stop(); });
+                this.keyRequests.set(key, request);
             };
             emit(pitch);
             return { release: () => emit(0) };
@@ -43,13 +71,16 @@ var NativeAudio;
         constructor(session, initial, end) {
             this.end = end;
             this.timer = 0;
+            this.finishing = false;
             this.sequence = 0;
+            this.keyRequests = new Map();
             this.seekId = 0;
             this.done = false;
             this.control = {};
             this.session = session;
             this.clock = new Timeline.PlaybackClock(initial, performance.now());
-            this.timer = window.setTimeout(() => this.poll(), 50);
+            if (!this.finishing)
+                this.schedule();
         }
         get finished() { return this.done; }
         // 视觉时钟可能领先最后一个输出缓冲。等声卡确认结束再让页面停止或循环。
@@ -81,7 +112,8 @@ var NativeAudio;
                 }
                 if (id === this.seekId && changes.seek === undefined && status.position !== undefined)
                     this.clock.sync(status.position, performance.now());
-                this.timer = window.setTimeout(() => this.poll(), 50);
+                if (!this.finishing)
+                    this.schedule();
             }
             catch (error) {
                 if (this.done)

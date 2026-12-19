@@ -62,6 +62,12 @@ def load(out_dir):
     """读取工程目录的 render.json；不存在时返回默认设置。"""
     path = Path(out_dir) / RENDER_FILE
     if not path.is_file():
+        from .project import migrate
+        doc = path.with_name("notes.json")
+        if doc.is_file():
+            _, layout = migrate(json.loads(doc.read_text(encoding="utf-8-sig")))
+            if layout is not None:
+                return legacy_settings(layout)
         return defaults()
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -101,6 +107,11 @@ def adopt_legacy(out_dir, layout, badge=None):
     """
     if (Path(out_dir) / RENDER_FILE).exists():
         return False
+    save(out_dir, legacy_settings(layout, badge))
+    return True
+
+
+def legacy_settings(layout, badge=None):
     settings = defaults()
     if isinstance(layout, dict):
         settings["layout"].update({k: v for k, v in layout.items() if k in LAYOUT_FIELDS})
@@ -108,8 +119,7 @@ def adopt_legacy(out_dir, layout, badge=None):
             badge = layout["badge"]
     if badge is not None:
         settings["badge"] = bool(badge)
-    save(out_dir, settings)
-    return True
+    return settings
 
 
 def subtitle_layout(settings):

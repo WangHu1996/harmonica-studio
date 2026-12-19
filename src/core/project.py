@@ -1,8 +1,7 @@
 """工程文件相关的纯函数：路径推导、校准标记、最近打开记录。
 
 notes.json（时间工程）只保存时间与校准事实；排版/渲染设置从 v1.1 起移到同目录的
-render.json（见 core.render_settings）。旧版 v1.0 仍可读取：read_project 会把其中
-的 layout 一次性搬到 render.json，再把数据升级到当前 FORMAT_VERSION。
+render.json（见 core.render_settings）。旧版 v1.0 仍可读取：只在保存时迁移旧排版文件。
 """
 import json
 from itertools import groupby
@@ -94,12 +93,8 @@ def validate_format(data):
 
 
 def read_project(path):
-    """读取并升级 notes.json；v1.0 的 layout 会在同目录转存为 render.json。"""
-    path = Path(path)
-    data, legacy_layout = migrate(json.loads(path.read_text(encoding="utf-8-sig")))
-    if legacy_layout is not None:
-        from .render_settings import adopt_legacy
-        adopt_legacy(path.parent, legacy_layout)
+    """只在内存迁移。打开、预览、扫描和评估不得在歌曲目录创建文件。"""
+    data, _ = migrate(json.loads(Path(path).read_text(encoding="utf-8-sig")))
     return data
 
 

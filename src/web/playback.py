@@ -68,7 +68,7 @@ class Playback:
         scene = req["scene"]
         if self.wave is not None and scene != "transcribe":
             raise ValueError("扒谱页只允许原曲试听")
-        if scene not in ("review", "reference", "transcribe", "take", "mix", "keyboard", "microphone"):
+        if scene not in ("review", "reference", "transcribe", "take", "mix", "keyboard", "microphone", "practice_take"):
             raise ValueError("未知的播放场景")
         if scene == "mix":
             dry = self.recordings.request(dict(req, action="mix_input"))
@@ -93,13 +93,17 @@ class Playback:
             offset = start + bounded(req.get("offset", 0), -self.duration-30, self.duration+30)
             if scene == "take":
                 name, rate = "master", MIX_RATE
-            elif scene in ("reference", "microphone") and req.get("preserve") and speed != 1:
+            elif scene in ("reference", "microphone", "practice_take") and req.get("preserve") and speed != 1:
                 name, factor, offset = "slow"+str(round(speed*100)), 1, offset/speed
             tracks[layer] = engine.Track(self.source(name), gain(layer), rate, offset, factor)
+        if scene == "practice_take":
+            take = self.recordings.practice_audio(req["temporary"])
+            if speed != take["speed"]:
+                raise ValueError("练习录音速度不匹配")
+            tracks["voice"] = engine.Track(take["samples"], 1., take["rate"], start/speed)
         if scene == "take":
-            payload = self.recordings.request(dict(req, action="play"))
-            samples, rate = sf.read(io.BytesIO(payload), dtype="float32")
-            tracks["voice"] = engine.Track(samples, 1., rate, start)
+            samples, rate = self.recordings.request(dict(req, action="take_segment", start=start, end=end))
+            tracks["voice"] = engine.Track(samples, 1., rate)
         if req.get("notes"):
             samples = voices.melody(req["notes"], start, seconds, speed, int(req.get("program", -1)),
                                     STATIC_DIR / "midi_tones", preserve=req.get("preserve"), plain=scene=="transcribe")
@@ -141,6 +145,12 @@ class Playback:
             if req["scene"]=="keyboard":
                 keyboard = voices.keyboard(int(req["program"]), STATIC_DIR / "midi_tones", float(req["speed"]))
             fx = insert_settings(settings(req["mix"])) if req["scene"]=="mix" else req.get("fx") if device else None
+            if device:
+                rate = device["rate"]
+                self.speed = float(req.get("speed", 1))
+                delay = bounded(req.get("delay", 0), -.5, .5)
+                self.zero = max(0, round((-float(req["start"])/self.speed+delay)*rate))
+                self.frames = []
             self.player = engine.Player(tracks, seconds, start, device_preferences(), device=device,
                                         keyboard=keyboard, fx=fx)
             self.session = secrets.token_hex(12)
@@ -150,6 +160,11 @@ class Playback:
         if not self.player or self.session != req.get("session"):
             return dict(running=False)
         self.heartbeat = time.monotonic()
+        if action == "finish" and self.player.device:
+            # 先冻结写指针，再取最后一个未轮询的区间。关闭后引擎仍持有原始数组。
+            player = self.player
+            self.close()
+            return dict(running=False, capture=self.chunk(player, True))
         if action == "stop":
             self.close()
             return dict(running=False)
@@ -176,7 +191,22 @@ class Playback:
             raise ValueError("未知播放操作")
         result = self.player.status()
         if self.player.device:
-            result["capture"] = self.player.capture()
+            result["capture"] = self.chunk(self.player, not result["running"])
         if not result["running"]:
             self.close()
         return result
+
+    def chunk(self, player, final):
+        chunk = player.capture()
+        chunk["zero"] = self.zero
+        if self.recordings is None:
+            return chunk
+        self.frames.extend(chunk["frames"])
+        if final and chunk["end"] > self.zero:
+            # 只保留最近一次练习；直接转交 NumPy 视图，网页无需再上传干音。
+            token = secrets.token_hex(12)
+            self.recordings.remember(token, player.engine.samples[:chunk["end"]], player.rate,
+                                     self.zero, self.frames, self.speed)
+            chunk["temporary"] = token
+            self.frames = []
+        return chunk

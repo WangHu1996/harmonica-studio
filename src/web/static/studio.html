@@ -6,6 +6,7 @@
   <title>口琴动态谱 · 工程</title>
   <link rel="stylesheet" href="/web-ui.css">
   <link rel="stylesheet" href="/studio.css">
+  <script src="/video-preview.js" defer></script>
   <script src="/studio.js" defer></script>
 </head>
 <body class="studio">
@@ -78,9 +79,39 @@
             <label>背景填充 <select id="fit"><option value="cover">铺满（裁切）</option><option value="contain">完整（黑边）</option><option value="stretch">拉伸</option><option value="blur">模糊铺底</option><option value="tile">平铺</option></select></label>
             <label class="check"><input id="badge" type="checkbox"> 显示歌名、速度和调号</label>
           </div>
-          <button data-job="preview" disabled>样式预览</button>
-          <img id="preview" alt="动态谱字幕样式预览" hidden>
+          <div id="screen" hidden>
+            <img id="preview" alt="动态谱字幕样式预览" hidden>
+            <video id="clipPlayer" controls playsinline preload="metadata" hidden></video>
+          </div>
+          <div class="actions" id="viewTools" hidden>
+            <button id="showStill">看静帧</button><button id="showClip">播放样片</button>
+            <label class="check"><input id="repeatClip" type="checkbox"> 循环</label>
+            <span id="clipInfo" class="muted"></span>
+          </div>
+          <div id="previewPanel" hidden>
+            <div class="section-heading">
+              <strong>成片时间轴</strong><output id="spanClock"></output>
+            </div>
+            <div id="clipTrack" aria-label="成片时间轴">
+              <div id="phraseMarks"></div>
+              <div id="clipWindow"></div><div id="clipCursor" hidden></div>
+              <button id="clipLeft" role="slider" aria-label="选段起点"></button>
+              <button id="clipRight" role="slider" aria-label="选段终点"></button>
+            </div>
+            <div class="actions clip-tools">
+              <select id="clipPhrase" aria-label="按乐句定位"></select>
+              <label>起点 <input id="clipStart" type="number" min="0" step="any" value="0"> 秒</label>
+              <button id="clipFive">5 秒</button><button id="clipTen">10 秒</button>
+              <label>样片音源 <select id="clipSource"></select></label>
+            </div>
+            <div class="actions">
+              <button data-job="preview" disabled>预览起点静帧</button>
+              <button data-job="clip" class="strong" disabled>生成带声样片</button>
+              <span class="muted">点乐句定位，拖动选区或两端调整，最长 10 秒。时间含片头。</span>
+            </div>
+          </div>
         </fieldset>
+        <div class="actions" id="previewWork" hidden><span role="status" id="previewStatus"></span><button id="cancelPreview">取消预览</button></div>
       </section>
       <section>
         <h2>导出内容</h2>
@@ -99,6 +130,7 @@
           </div>
           <div class="export-row">
             <label class="check"><input type="checkbox" value="record" name="export" checked> 录音视频</label>
+            <label id="mixChoice" class="check" hidden><input type="checkbox" id="useMix"> 使用整曲混音 WAV</label>
             <button data-job="record" disabled>导出 MP4</button>
           </div>
           <div class="export-row">

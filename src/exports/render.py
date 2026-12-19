@@ -6,7 +6,9 @@ subtitles.video()（成片/透明通道/PNG 序列）与 subtitles.preview()（�
 """
 from __future__ import annotations
 
+import math
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,33 +59,57 @@ def tile_image(source, width, height, work):
     return target
 
 
-def run_with_progress(cmd, total, progress, cwd):
-    """Run ffmpeg and report real progress from -progress pipe:1."""
-    if progress is None:
+class Cancelled(RuntimeError):
+    """用户取消预览。临时文件由调用方清理。"""
+
+
+def run_with_progress(cmd, total, progress, cwd, cancel=None):
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("预览已取消")
+    if cancel is None and progress is None:
         subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.DEVNULL, **NO_WINDOW)
         return
-    full = cmd[:5] + ["-progress", "pipe:1", "-nostats"] + cmd[5:]
-    proc = subprocess.Popen(full, cwd=cwd,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            **NO_WINDOW)
-    for line in proc.stdout:
-        key, _, value = line.strip().partition("=")
-        if key in ("out_time_us", "out_time_ms") and total:
-            try:
-                done = int(value) / 1e6
-            except ValueError:
-                continue
-            progress(min(1.0, max(0.0, done / total)))
-        elif key == "out_time" and total:
-            try:
-                hours, minutes, seconds = value.split(":")
-                done = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-            except ValueError:
-                continue
-            progress(min(1.0, max(0.0, done / total)))
-    error = proc.stderr.read()
-    if proc.wait() != 0:
-        raise RuntimeError(f"FFmpeg 渲染失败：{error[-400:]}")
+    # 解码长音频和循环视频在产生第一帧前也能取消。
+    proc = subprocess.Popen(cmd[:5]+["-progress","pipe:1","-nostats"]+cmd[5:], cwd=cwd,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **NO_WINDOW)
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(.08):
+            if cancel.is_set() and proc.poll() is None:
+                proc.kill()
+                return
+
+    thread = threading.Thread(target=watch, daemon=True)
+    if cancel is not None:
+        thread.start()
+    try:
+        with proc:
+            errors = []
+            for raw in proc.stdout:
+                line = raw.decode("utf8", "replace").strip()
+                if line.startswith(("out_time_ms=", "out_time_us=")) and total and progress:
+                    value = line.partition("=")[2]
+                    if value.isdigit():
+                        progress(min(1., int(value)/1e6/total))
+                elif line.startswith("out_time=") and total and progress:
+                    try:
+                        h, m, sec = line[9:].split(":")
+                        seconds = int(h)*3600 + int(m)*60 + float(sec)
+                    except ValueError:
+                        continue
+                    progress(min(1., max(0., seconds/total)))
+                elif "=" not in line:
+                    errors = errors[-8:] + [line]
+            code = proc.wait()
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("预览已取消")
+        if code:
+            raise RuntimeError("FFmpeg 渲染失败。"+" ".join(errors)[-500:])
+    finally:
+        done.set()
+        if cancel is not None:
+            thread.join()
 
 
 @dataclass(frozen=True)
@@ -150,61 +176,72 @@ def background_layer(spec: RenderSpec, *, background=None, background_video=None
                   f"color=c=0x192631:s={spec.width}x{spec.height}:r={spec.fps}"), "")
 
 
-def still_layer(spec: RenderSpec, time, *, background=None, background_video=None, work=None) -> Layer:
-    """静帧预览的基础画面：按时间点取背景视频的一帧，或给图片/底色加时间戳。"""
-    if background_video:
-        return Layer("background-video",
-                     ("-ss", f"{time:.3f}", "-copyts", "-i", str(Path(background_video).resolve())),
-                     fit_chain(spec.fit, spec.width, spec.height))
-    if background:
-        source = Path(background)
-        if fit_name(spec.fit) == "tile":
-            source = tile_image(source, spec.width, spec.height, work)
-            chain = f"scale={spec.width}:{spec.height},setsar=1"
-        else:
-            chain = fit_chain(spec.fit, spec.width, spec.height)
-        return Layer("background-image",
-                     ("-itsoffset", f"{time:.3f}", "-loop", "1", "-framerate", "30", "-i",
-                      str(source.resolve())), chain)
-    return Layer("colour",
-                 ("-itsoffset", f"{time:.3f}", "-f", "lavfi", "-i",
-                  f"color=c=0x192631:s={spec.width}x{spec.height}:r=30"), "")
+@dataclass(frozen=True)
+class FrameRange:
+    """成片帧号区间 [first, stop)。音频边界按绝对帧号换算，避免重复舍入。"""
+    first: int
+    stop: int
+
+    @classmethod
+    def select(cls, spec, start, seconds):
+        if not math.isfinite(start) or start < 0 or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("请输入有效的预览起点和时长。")
+        first = math.floor(start*spec.fps + 1e-8)
+        if first >= spec.frames:
+            raise ValueError("预览起点已超出成片。")
+        return cls(first, min(spec.frames, first+max(1,round(seconds*spec.fps))))
 
 
-def video_filter(layer: Layer, spec: RenderSpec) -> str:
+def still_layer(spec, time, **kwargs):
+    return background_layer(spec, **kwargs)
+
+
+def video_filter(layer: Layer, spec: RenderSpec, span=None) -> str:
     """成片的视频滤镜：统一帧率 → 基础图层滤镜 → 最后烧录 ASS（简谱永远在最上层）。"""
     parts = [f"setpts=PTS-STARTPTS,fps={spec.fps}"]
+    if span:
+        # 视频循环与成片使用同一解码序列，先丢弃区间外的帧再做缩放和绘制。
+        # 静态图与纯色直接设置绝对时间，不需要解码起点之前的帧。
+        first = span.first if layer.name == "background-video" else 0
+        parts.append(f"trim=start_frame={first}:end_frame={first+span.stop-span.first}")
+        parts.append(f"setpts=PTS-STARTPTS+{span.first}")
     if layer.filter:
         parts.append(layer.filter)
     parts.append(ASS_FILTER)
+    if span:
+        parts.append("setpts=PTS-STARTPTS")
     return ",".join(parts)
 
 
-def audio_filter(spec: RenderSpec) -> str:
+def audio_filter(spec: RenderSpec, span=None) -> str:
     clock = spec.clock
     text = f"aresample={clock.rate},asetpts=N/SR/TB,"
     # 老版 FFmpeg（本机配置的 2017 构建）的 adelay 不接受 0 延迟：片头为零时省略。
     if clock.origin:
-        text += f"adelay={clock.origin}S,"
+        text += f"adelay={clock.origin}S|{clock.origin}S,"
     text += f"apad=whole_len={spec.audio_length},atrim=end_sample={spec.audio_length}"
+    if span:
+        text += (f",atrim=start_sample={clock.video_sample(span.first)}:"
+                 f"end_sample={clock.video_sample(span.stop)},asetpts=PTS-STARTPTS")
     return text
 
 
-def decode_audio(backing, work):
-    """把成片音轨解码成 48 kHz 浮点 WAV；与封装分开做，避免部分 MP3 尾标签被旧版 FFmpeg 当坏包。"""
-    subprocess.run([ffmpeg(), "-v", "error", "-nostdin", "-y", "-i", str(Path(backing).resolve()),
+def decode_audio(backing, work, cancel=None, until=None):
+    """把成片音轨解码成浮点 WAV；与封装分开做，避免部分 MP3 尾标签被旧版 FFmpeg 当坏包。"""
+    limit = ["-t", f"{until:.9f}"] if until else []
+    run_with_progress([ffmpeg(), "-v", "error", "-nostdin", "-y", "-i", str(Path(backing).resolve()), *limit,
                     "-map", "0:a:0", "-map_metadata", "-1", "-c:a", "pcm_f32le", "backing.wav"],
-                   cwd=work, check=True, **NO_WINDOW)
+                   0, None, work, cancel)
 
 
-def opaque_command(work, spec: RenderSpec, *, background=None, background_video=None) -> list:
+def opaque_command(work, spec: RenderSpec, *, background=None, background_video=None, span=None) -> list:
     """成片（背景/简谱/音频）的 ffmpeg 命令。cwd=work，backing.wav 由 decode_audio 生成。"""
     layer = background_layer(spec, background=background, background_video=background_video, work=work)
     return [ffmpeg(), "-v", "error", "-nostdin", "-y", *layer.inputs, "-i", "backing.wav",
-            "-map", "0:v:0", "-map", "1:a:0", "-vf", video_filter(layer, spec),
+            "-map", "0:v:0", "-map", "1:a:0", "-vf", video_filter(layer, spec, span),
             "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
-            "-af", audio_filter(spec), "-c:a", "aac", "-b:a", "256k",
-            "-t", f"{spec.frames / spec.fps:.9f}", "-movflags", "+faststart", "complete.mp4"]
+            "-af", audio_filter(spec, span), "-c:a", "aac", "-b:a", "256k",
+            "-t", f"{((span.stop-span.first) if span else spec.frames) / spec.fps:.9f}", "-movflags", "+faststart", "complete.mp4"]
 
 
 def score_channel_command(work, spec: RenderSpec, *, png=False, preview=False) -> list:
@@ -230,6 +267,9 @@ def score_channel_command(work, spec: RenderSpec, *, png=False, preview=False) -
 def still_command(work, spec: RenderSpec, *, time, background=None, background_video=None) -> list:
     """单帧预览的 ffmpeg 命令，输出 work/preview.png。"""
     layer = still_layer(spec, time, background=background, background_video=background_video, work=work)
-    parts = [layer.filter, ASS_FILTER] if layer.filter else [ASS_FILTER]
-    return [ffmpeg(), "-v", "error", "-nostdin", "-y", *layer.inputs, "-vf", ",".join(parts),
+    if not math.isfinite(time) or time < 0:
+        raise ValueError("预览位置无效")
+    first = math.floor(time*spec.fps+1e-8)
+    chain = video_filter(layer, spec, FrameRange(first,first+1))
+    return [ffmpeg(), "-v", "error", "-nostdin", "-y", *layer.inputs, "-map", "0:v:0", "-vf", chain,
             "-frames:v", "1", "preview.png"]

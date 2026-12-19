@@ -1,6 +1,7 @@
 """Offline harmonica karaoke: compact chart + original + backing -> timed notes, MIDI and video."""
 import argparse
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -55,7 +56,10 @@ def main():
     sheet.add_argument("--pdf", action="store_true", help="also merge the pages into one PDF")
     pre = cmds.add_parser("preview", help="render one frame of the score for a quick style check")
     pre.add_argument("json", type=Path)
-    pre.add_argument("--time", type=float, help="seconds (default: one second into the first phrase)")
+    pre.add_argument("--time", type=float, help="seconds on the output timeline, including intro (default: first note)")
+    pre.add_argument("--seconds", type=float, help="render an MP4 sample of up to 10 seconds")
+    pre.add_argument("--audio", type=Path, help="sample audio instead of the project backing")
+    pre.add_argument("--fps", type=int)
     pre.add_argument("--style", choices=tuple(workflow.STYLES))
     pre.add_argument("--font-size", type=int)
     pre.add_argument("--size")
@@ -80,18 +84,29 @@ def main():
         # 预览不改写项目设置：显式参数只对本次生效，其余沿用 render.json。
         render = render_settings.resolve(render_settings.load(args.json.parent), render_settings.from_args(args))
         layout = render_settings.subtitle_layout(render)
-        ass = args.json.with_name("score.ass")
-        body = make_ass(data, 2.4, 160, layout)
-        body += badge_event(data, data["duration"] + float(data.get("intro_seconds") or 0), layout)
-        ass.write_text(body, encoding="utf-8-sig")
-        picture = args.background_video or args.background or workflow.project_media(args.json, data).get("background")
-        is_video = args.background_video is not None or (
-            picture is not None and picture.suffix.lower() in workflow.VIDEOS)
-        moment = args.time if args.time is not None else min(n["start"] for n in data["notes"]) + 1.0
-        target = args.out or args.json.with_name("样式预览.png")
-        preview_frame(ass, target, moment,
-                      None if is_video else picture, picture if is_video else None,
-                      render["video"]["size"], render["video"]["fit"])
+        assets = workflow.project_media(args.json, data)
+        picture = args.background_video or args.background or assets.get("background")
+        motion = args.background_video is not None or (picture and picture.suffix.lower() in workflow.VIDEOS)
+        intro = data.get("intro_seconds",0.)
+        moment = args.time if args.time is not None else min(n["start"] for n in data["notes"])+intro
+        options = dict(render["video"], background=None if motion else picture,
+                       background_video=picture if motion else None)
+        with tempfile.TemporaryDirectory() as tmp:
+            ass = Path(tmp)/"score.ass"
+            body = make_ass(data, max(2.4,3*data.get("beat_seconds",.5)), 160, layout)
+            body += badge_event(data, data["duration"]+intro, layout)
+            ass.write_text(body, encoding="utf-8-sig")
+            if args.seconds is None:
+                target = args.out or args.json.with_name("样式预览.png")
+                preview_frame(ass, target, moment, **options)
+            else:
+                if not 0 < args.seconds <= 10:
+                    raise ValueError("样片时长应在 0 到 10 秒之间。")
+                track = args.audio or assets.get("backing")
+                if not track or not track.is_file():
+                    raise ValueError("找不到样片音源，请指定 --audio")
+                target = args.out or args.json.with_name("带声样片.mp4")
+                video(ass,track,target,data["duration"],intro=intro,clip=(moment,args.seconds),**options)
         print(target.resolve())
         return
     if args.action == "auto":

@@ -284,23 +284,15 @@ function drawRecording(context, width, height, notes, time, frames, beat, offset
 }
 
 // 已由本机声卡按帧采集。音频与音高帧使用相同的倒数和延迟补偿，只补偿一次。
-function beginNativePractice(run, rate, delay) {
-  const zero = Math.round((-run.from/run.speed + delay)*rate);
-  const buffer = audio.createBuffer(1,Math.ceil((run.end/run.speed+.45)*rate),rate);
-  const pcm = buffer.getChannelData(0);
+function beginNativePractice(run, rate) {
   const state = {index:0,votes:[0,0,0]};
-  const capture = run.capture = {microphone:{close:()=>run.native.stop()},buffer,frames:[],written:0,offset:run.offset};
+  const capture = run.capture = {microphone:{close:()=>run.native.stop()},rate,frames:[],written:0,offset:run.offset};
   run.native.monitor = liveFx;
   run.native.capture = chunk => {
     if (game!==run) return;
-    const raw = atob(chunk.pcm);
-    const data = new Float32Array(Uint8Array.from(raw,x=>x.charCodeAt(0)).buffer);
-    const index = chunk.start-zero;
-    const first = Math.max(0,-index), last = Math.min(data.length,pcm.length-index);
-    if (last>first) {
-      pcm.set(data.subarray(first,last),index+first);
-      capture.written = index+last;
-    }
+    const zero = chunk.zero;
+    capture.written = Math.max(0,chunk.end-zero);
+    if (chunk.temporary) capture.temporary = chunk.temporary;
     for (const [i,pitch,level] of chunk.frames) {
       const time = (i-zero)/rate*run.speed;
       el('micLevel').value = Math.min(1,level*7);

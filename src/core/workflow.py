@@ -144,7 +144,7 @@ def _generate(args, inputs, out):
     migrated = False
     if saved:
         on_disk = json.loads(doc.read_text(encoding="utf-8-sig")).get("format_version") or "v1.0"
-        stored = read_project(doc)      # v1.0 的 layout 会在这时转存到 render.json
+        stored = read_project(doc)
         data = compact_project(stored)
         migrated = on_disk != FORMAT_VERSION or data != stored or tuple(data) != tuple(stored)
         protected = data.get("timing_edited") or data["calibrated_phrases"]

@@ -32,7 +32,24 @@
 .settings label:not(.check){display:grid;gap:4px;color:#4b5e6a}
 .settings .check{align-self:end;min-height:2.4rem}
 .settings select,.settings input{min-width:0}
-.studio #preview{max-width:100%;margin-top:12px;display:block;border-radius:6px}
+#screen{background:#12222a;border-radius:8px;overflow:hidden}
+#screen img,#screen video{display:block;width:100%;max-height:45vh;object-fit:contain;margin:auto}
+#viewTools,#previewWork{margin-top:10px}
+#previewPanel{margin-top:16px;padding-top:15px;border-top:1px solid #dae4e3}
+#spanClock,#clipInfo{font-variant-numeric:tabular-nums}
+#clipTrack{height:54px;position:relative;background:#e8eff0;border-radius:5px;margin:0 9px 14px;touch-action:none;user-select:none;cursor:crosshair}
+#phraseMarks span{position:absolute;top:9px;bottom:9px;line-height:36px;text-align:center;border-radius:3px;background:#bdd4d8;color:#193e48;overflow:hidden;box-shadow:inset -1px 0 #fff;font-size:.85rem}
+#phraseMarks span:nth-child(even){background:#d3e3e4}
+#clipWindow{position:absolute;top:0;bottom:0;background:#38ad9d42;border-block:3px solid #146c62;cursor:grab}
+#clipTrack button{position:absolute;top:0;height:100%;padding:0;width:11px;border:0;background:#146c62;cursor:ew-resize}
+#clipLeft{transform:translateX(-100%);border-radius:5px 0 0 5px}
+#clipRight{border-radius:0 5px 5px 0}
+#clipTrack button:after{content:"";display:block;width:1px;background:white;height:18px;margin:auto}
+#clipCursor{pointer-events:none;position:absolute;top:-4px;bottom:-4px;width:2px;background:#da733b;z-index:2}
+.clip-tools{margin:10px 0 12px}
+.clip-tools select{max-width:min(280px,75vw)}
+#clipStart{width:7em}
+#viewTools .muted{overflow-wrap:anywhere}
 .studio [hidden],.studio #preview[hidden]{display:none}
 .export-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:9px 0;border-top:1px solid #d6ddd9}
 .batch{margin-top:8px}

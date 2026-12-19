@@ -124,6 +124,11 @@ button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-vi
       <button id="nativeBegin">正式录音</button><button id="nativeStop" disabled>停止录制</button>
       <span id="recordProgress"></span><span class="muted">灰色未录 · 黄色待选 · 绿色已确认</span>
     </div>
+    <div class="bar" id="recoveries" hidden>
+      <label>中断录音 <select id="pendingTake"></select></label>
+      <button id="listenRecovery">试听</button><button id="recover">恢复完整乐句</button>
+      <button id="discard_recovery">丢弃</button>
+    </div>
     <details id="liveEffects" hidden><summary>耳机监听与实时效果 · 仅影响监听</summary>
       <div class="bar"><label><input type="checkbox" id="listenInput"> 开启监听</label>
         <span class="muted">先戴耳机，避免啸叫。使用声卡直通时请关闭软件监听。练习选择 C++ 声卡后生效，正式录音始终使用声卡。</span></div>

@@ -131,9 +131,10 @@ function setAlbum(result) {
 async function refreshAlbum() {
   const result = await recordRequest('state');
   setAlbum(result);
+  showRecovery(result.pending ?? []);
   el('mixEffect').value = String(album.mix.realtime || 0);
   for (const [key] of mixFields)
-    el('mix-'+key).value = album.mix[key] ?? insertFields.find(f=>f[0]===key)?.[5];
+    el('mix-'+key).value = album.mix[key] ?? fxFields.find(f=>f[0]===key)?.[5];
   updateMixValues();
   el('mixSeek').max = score.duration;
   updateMixClock();
@@ -237,16 +238,24 @@ function studioBacking() {
 // 载入历史 Take 时复用录音练习的逐帧评分、单音回听与时间轴。
 async function loadVersion(take) {
   await ensureStudioAudio();
-  const buffer = await recordRequest('play',{take:take.id});
-  const samples = buffer.getChannelData(0), frames = [], rate = buffer.sampleRate;
-  for (let i = 0; i+2048<=samples.length; i+=1024) {
-    const block = samples.subarray(i,i+2048);
-    let power = 0;
-    for (const value of block) power += value*value;
-    const level = Math.sqrt(power/block.length);
-    const pitch = level > .004 ? detectPitch(block,rate) : null;
-    frames.push({time:(i+1024)/rate,pitch,level,length:1024/rate});
-    if (i%(1024*300)===0) await new Promise(resolve => setTimeout(resolve,0));
+  let buffer = null;
+  const frames = [];
+  if (score.native_audio) {
+    const data = await recordRequest('analysis',{take:take.id});
+    for (const [i,pitch,level] of data.frames)
+      frames.push({time:i/data.rate,pitch,level,length:data.hop/data.rate});
+  } else {
+    buffer = await recordRequest('play',{take:take.id});
+    const samples = buffer.getChannelData(0), rate = buffer.sampleRate;
+    for (let i=0; i+2048<=samples.length; i+=512) {
+      const block = samples.subarray(i,i+2048);
+      let power = 0;
+      for (const value of block) power += value*value;
+      const level = Math.sqrt(power/block.length);
+      const pitch = level>.004 ? detectPitch(block,rate) : null;
+      frames.push({time:(i+1024)/rate,pitch,level,length:512/rate});
+      if (i%(512*150)===0) await new Promise(resolve=>setTimeout(resolve,0));
+    }
   }
   recording = {key:chart.key,first:chart.first,last:chart.last,notes:chart.notes,buffer,frames,speed:1,
                end:chart.end,saved:take.id};
@@ -257,10 +266,16 @@ async function loadVersion(take) {
 
 async function savePractice() {
   const take = attempt();
-  const rate = take.buffer.sampleRate;
-  const samples = take.buffer.getChannelData(0).subarray(0,Math.round(take.end*rate));
-  const result = await recordRequest('upload',{rate},samples);
+  let result;
+  if (take.temporary) {
+    result = await recordRequest('save_practice',{temporary:take.temporary});
+  } else {
+    const rate = take.buffer.sampleRate;
+    const samples = take.buffer.getChannelData(0).subarray(0,Math.round(take.end*rate));
+    result = await recordRequest('upload',{rate},samples);
+  }
   take.saved = result.added;
+  take.temporary = null;
   setAlbum(result);
   selectSavedRange(result.added);
   if (!attempt()) await loadVersion(currentTake());
@@ -312,6 +327,7 @@ function nativeTimeline(lead, delay) {
 }
 
 async function captureNative(measure) {
+  stopRecovery();
   const config = hardwareConfig();
   await saveDevice();
   finishRequested = false;
@@ -484,6 +500,7 @@ async function saveMix() {
 }
 
 async function previewMix(time) {
+  stopRecovery();
   await ensureStudioAudio();
   await saveMix();
   mixMessage('正在拼接已确认乐句并加载原始伴奏…');
@@ -554,7 +571,43 @@ async function exportAudio(action) {
   mixMessage('已导出 '+result.path + reduction + (missing ? ' · '+missing+' 句未确认，口琴轨留白' : ''));
 }
 
+let recoverySource;
+function stopRecovery() {
+  recoverySource?.stop();
+  recoverySource = null;
+  el('listenRecovery').textContent = '试听';
+}
+
+function showRecovery(items) {
+  stopRecovery();
+  el('recoveries').hidden = !items.length;
+  el('pendingTake').replaceChildren(...items.map(t=>
+    new Option(t.created+' · 第 '+t.first+' 句起 · '+t.seconds+' 秒', t.id)));
+}
+
 function bindRecorder() {
+  el('pendingTake').onchange = stopRecovery;
+  el('listenRecovery').onclick = () => studioAction(async () => {
+    if (recoverySource) return stopRecovery();
+    await ensureStudioAudio();
+    const buffer = await recordRequest('listen_recovery',{id:el('pendingTake').value});
+    const node = recoverySource = studioAudio.createBufferSource();
+    node.buffer = buffer;
+    node.connect(studioAudio.destination);
+    node.onended = () => { if (recoverySource===node) stopRecovery(); };
+    node.start();
+    el('listenRecovery').textContent = '停止试听';
+  });
+  for (const action of ['recover','discard_recovery']) {
+    el(action).onclick = () => studioAction(async () => {
+      if (action==='discard_recovery' && !confirm('永久丢弃选中的中断录音？')) return;
+      stopRecovery();
+      const result = await recordRequest(action,{id:el('pendingTake').value});
+      await refreshAlbum();
+      if (result.added) selectSavedRange(result.added);
+      recMessage(result.added ? '已恢复为未确认版本，请回听后再确认。' : '已丢弃中断录音。');
+    });
+  }
   el('listenInput').checked = false;
   for (const [name,title,min,max,step,value,unit] of fxFields) {
     const label = document.createElement('label'), input = document.createElement('input');
@@ -621,6 +674,7 @@ function bindRecorder() {
       const target = el('mix-'+name);
       if (target) target.value = el('fx-'+name).value;
     }
+    el('mix-predelay').value = 0; // 监听支路无预延迟
     el('mixEffect').value = '1';
     const playing = !!mixPlayer;
     if (playing) stopMix();

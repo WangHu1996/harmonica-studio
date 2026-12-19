@@ -47,7 +47,11 @@ function updateMode() {
       `漏按和多按会中断连击，每次多按扣一个音满分的 ${extraPenalty}%。`;
 }
 function clock(run, eventTime = performance.now()) {
-  if (run.native) return (run.from ?? 0)+run.native.read()*run.speed;
+  if (run.native) {
+    // 按事件发生时刻判定。主线程忙碌延迟派发键盘事件时，绘图时钟仍独立前进。
+    const delay = Math.max(0,performance.now()-eventTime)/1000;
+    return (run.from ?? 0)+Math.max(0,run.native.read()-delay)*run.speed;
+  }
   // 对准实际播放到的采样位置，供落块和按键共用。
   const stamp = audio.getOutputTimestamp?.();
   const now = stamp?.performanceTime > 0 && audio.state === 'running'
@@ -273,6 +277,7 @@ function clickAt(time, strong) {
 
 async function start(mode, from, until) {
   if (game || loading || !chart || recorderBusy || mixPlayer) return;
+  stopRecovery();
   loading = true;
   controls();
   status('正在准备音频…');
@@ -301,6 +306,7 @@ async function start(mode, from, until) {
     const offset = micMode() ? last?.micGrade.offset ?? micOffset(notes) : 0;
     // 练习倒数、键盘和采集共用声卡时钟。浏览器后端保留原练习逻辑。
     let native = null;
+    const temporary = mode==='replay' && micMode() && !last.saved && last.temporary;
     const saved = mode==='replay' && micMode() && last.saved && speed===1;
     const device = mode==='record' && hardware.length ? hardwareConfig() : null;
     const delay = device ? el('recDelay').valueAsNumber/1000 : 0;
@@ -309,16 +315,16 @@ async function start(mode, from, until) {
       native = await NativeAudio.play({
         scene:device?'microphone':'keyboard',start:-lead,end:finish,speed,offset:chart.start,
         layer:el('backing').checked?'backing':'off',gains:{backing:Number(el('backingVolume').value)/100},
-        program:tone.program,preserve:!!device,beat:score.beat,device,fx:device?liveFx():null
+        program:tone.program,preserve:!!device,beat:score.beat,device,delay,fx:device?liveFx():null
       },(finish+lead)/speed);
       if (native) from = -lead;
-    } else if (saved || mode==='reference' || (mode==='replay' && !micMode())) {
+    } else if (saved || temporary || mode==='reference' || (mode==='replay' && !micMode())) {
       const begin = from ?? -lead;
       native = await NativeAudio.play({
-        scene:saved?'take':'reference',start:begin,end,speed,offset:chart.start,
+        scene:temporary?'practice_take':saved?'take':'reference',temporary,start:begin,end,speed,offset:chart.start,
         layer:el('backing').checked?'backing':'off',gains:{backing:Number(el('backingVolume').value)/100},
         program:tone.program,preserve:micMode(),revision:score.revision,...recRange(),take:last?.saved,
-        notes:saved ? [] : notes.map(n=>({start:n.start,end:n.end,pitch:micMode()?n.written_pitch+offset:n.pitch}))
+        notes:saved || temporary ? [] : notes.map(n=>({start:n.start,end:n.end,pitch:micMode()?n.written_pitch+offset:n.pitch}))
       },(end-begin)/speed);
       if (native) from = begin;
     }
@@ -329,6 +335,11 @@ async function start(mode, from, until) {
     if (!native && mode === 'record') {
       status('正在连接麦克风，请允许访问…');
       microphone = await openMicrophone(audio);
+    }
+    if (!native && micMode() && mode==='replay' && !last.buffer) {
+      await ensureStudioAudio();
+      last.buffer = temporary ? await recordRequest('practice_audio',{temporary})
+                              : await recordRequest('play',{take:last.saved});
     }
     game = {mode, chart, notes, native, speed, offset, from, start:audio.currentTime+.08+(lead-(from ?? 0))/speed, sample, tone, end,
             deadline:end+(practicing ? .45 : .06)*speed,
@@ -341,7 +352,7 @@ async function start(mode, from, until) {
     if (backing) startBacking(game, backing);
     if (practicing) {
       if (native && device) {
-        beginNativePractice(game,device.rate,delay);
+        beginNativePractice(game,device.rate);
       } else if (microphone) {
         beginRecording(game, audio, microphone);
       } else {
@@ -415,9 +426,16 @@ function release(key, eventTime, scoreRelease = true) {
   }
 }
 
-function stop(completed = false) {
-  if (!game) return;
+async function stop(completed = false) {
+  if (!game || game.stopping) return;
   const run = game;
+  if (run.native && run.capture && !run.native.finished) {
+    run.stopping = true;
+    cancelAnimationFrame(run.frame);
+    el('stop').disabled = true;
+    try { await run.native.finish(); }
+    catch (error) { recMessage('未能取回最后一段录音。'+error.message); }
+  }
   if (run.mode === 'replay' && micMode()) {
     positionReplay(completed ? run.end : Math.max(run.from ?? 0,clock(run)));
   }
@@ -432,14 +450,15 @@ function stop(completed = false) {
     microphone.close();
     el('micLevel').value = 0;
     el('micPitch').textContent = '—';
-    const end = written / buffer.sampleRate * run.speed;
+    const temporary = run.capture.temporary;
+    const end = run.native && !temporary ? 0 : written / (run.capture.rate ?? buffer.sampleRate) * run.speed;
     if (end > 0) {
       const notes = run.notes.filter(n => n.start < end);
-      recording = {key:run.chart.key, first:run.chart.first, last:run.chart.last, buffer, frames, speed:run.speed, end, notes};
+      recording = {key:run.chart.key, first:run.chart.first, last:run.chart.last, buffer, temporary, frames, speed:run.speed, end, notes};
       scoreTake(recording);
       recordingStatus = frames.some(frame => frame.pitch != null)
         ? '录音已结束，可回放本次吹奏。' : '未检测到稳定音高，请检查麦克风输入电平。';
-    } else if (completed) {
+    } else if (completed || run.native) {
       recordingStatus = '未收到麦克风数据，请检查系统录音设备。';
     }
   }

@@ -14,6 +14,7 @@ import webbrowser
 from core import commands, media, project, store, workflow
 from exports.fonts import DEFAULT_SCORE_FONT, available_score_fonts
 
+from . import video_preview
 from .local_web import API_ERRORS, LocalHandler, loopback_server, static_files
 
 
@@ -29,7 +30,7 @@ PICKERS = {
     "background": ("选择背景图或视频", media.IMAGES | media.VIDEOS),
 }
 EXPORTS = {"sheet", "sheet_png", "video", "record", "alpha"}
-JOBS = EXPORTS | {"midi", "csv", "preview", "export"}
+JOBS = EXPORTS | {"midi", "csv", "preview", "clip", "export"}
 APP_ROOT = Path(__file__).resolve().parents[2]
 # 可选：素材库放在仓库之外时用 HARMONICA_RESOURCE_ROOT 指定；默认使用仓库根（与相对路径的歌曲目录一致）。
 RESOURCE_ROOT = Path(os.environ.get("HARMONICA_RESOURCE_ROOT") or APP_ROOT).expanduser()
@@ -174,6 +175,10 @@ class Studio:
         self.transcription = None
         self.job = None
         self.closing = False
+        self.cancel_preview = threading.Event()
+        self.clip = None
+        self.clip_dir = None
+        self.preview_options = {}
         self.logs = deque(maxlen=120)
         if initial:
             try:
@@ -241,6 +246,7 @@ class Studio:
                 self.editor.close_recording()
             self.session = secrets.token_urlsafe(12)
             self.editor = None
+            self.clip = None
             self.job = None
         if updated != self.fields:
             if self.transcription:
@@ -269,7 +275,8 @@ class Studio:
         folder = Path(self.fields["folder"]).expanduser() if self.fields["folder"] else None
         record = self.asset("record")
         return dict(key=self.token, project_id=self.session, fields=self.fields.copy(), settings=self.settings.copy(),
-                    score_fonts=available_score_fonts(), ready=ready,
+                    score_fonts=available_score_fonts(), ready=ready, clip=self.clip,
+                    timeline_version=str(project.notes_path(out).stat().st_mtime_ns) if ready else None,
                     score_warning=media.score_title_warning(folder, self.asset("score"), self.asset("original"))
                     if folder else "",
                     midi=midi, calibrated=calibrated, review=url if midi and ready else None,
@@ -291,7 +298,7 @@ class Studio:
             self.editor = build_handler(out, studio=True, folder=folder)
         return self.editor
 
-    def launch(self, kind, selected, replace=False):
+    def launch(self, kind, selected, replace=False, options=None):
         self.idle()
         if kind not in JOBS:
             raise ValueError("未知任务。")
@@ -305,6 +312,10 @@ class Studio:
             store.check_midi_generation(out, midi_mode)
         if kind == "export" and (not isinstance(selected, list) or not selected or set(selected) - EXPORTS):
             raise ValueError("请至少选择一种导出产物。")
+        self.preview_options = options or {}
+        if not isinstance(self.preview_options, dict):
+            raise ValueError("无效的预览设置")
+        self.cancel_preview.clear()
         self.logs.clear()
         self.job = dict(kind=kind, running=True, progress=0, message="正在准备…", error=None)
         threading.Thread(target=self.run_job,
@@ -319,6 +330,9 @@ class Studio:
         try:
             if kind == "midi":
                 self.generate(out, fields, settings, midi_mode)
+            elif kind == "clip":
+                # 样片只读工程，渲染及媒体文件都在临时目录，避免阻塞编辑器保存。
+                self.export(out, fields, settings, [kind])
             elif kind == "csv":
                 target = workflow.export_notes_csv(project.notes_path(out))
                 with self.lock:
@@ -328,8 +342,11 @@ class Studio:
                     self.export(out, fields, settings, selected if kind == "export" else [kind])
         except Exception as exc:
             with self.lock:
-                self.logs.append(str(exc))
-                self.job.update(running=False, error=str(exc), message="任务未完成")
+                if self.cancel_preview.is_set():
+                    self.job.update(running=False, message="预览已取消")
+                else:
+                    self.logs.append(str(exc))
+                    self.job.update(running=False, error=str(exc), message="任务未完成")
         else:
             with self.lock:
                 if kind == "midi":
@@ -380,7 +397,7 @@ class Studio:
         duration, intro = data["duration"], data.get("intro_seconds", 0.)
         root = Path(fields["folder"] or out.parent).expanduser()
         background = root / Path(fields["background"]).expanduser() if fields["background"] else None
-        if background and not background.is_file() and any(task in ("preview", "video", "record") for task in tasks):
+        if background and not background.is_file() and any(task in ("preview", "clip", "video", "record") for task in tasks):
             raise ValueError(f"找不到背景文件：{background}")
         motion = background is not None and background.suffix.lower() in media.VIDEOS
         picture, background_video = (None, background) if motion else (background, None)
@@ -391,9 +408,11 @@ class Studio:
         render = render_settings.resolve(render_settings.load(out), overrides)
         layout = render_settings.subtitle_layout(render)
         size, fps, fit = (render["video"][key] for key in ("size", "fps", "fit"))
-        stages = {"sheet": "导出简谱 PDF", "sheet_png": "导出简谱图片", "video": "生成伴奏视频",
+        stages = {"clip": "生成带声样片", "sheet": "导出简谱 PDF", "sheet_png": "导出简谱图片", "video": "生成伴奏视频",
                   "record": "生成录音视频", "alpha": "导出透明字幕通道", "preview": "生成样式预览"}
         record = root / Path(fields["record"]).expanduser() if fields["record"] else None
+        if self.preview_options.get("use_mix") is True:
+            record = out / "recordings" / "整曲混音.wav"
         if "record" in tasks and (not record or not record.is_file()):
             raise ValueError("请先选择录音文件。")
         backing = None
@@ -417,11 +436,45 @@ class Studio:
                 if task in ("sheet", "sheet_png"):
                     outputs = render_file(doc, out, title, pdf=task == "sheet", png=task == "sheet_png",
                                           score_font=settings["score_font"])
-                elif task == "preview":
-                    target = out / media.STYLE_PREVIEW
-                    preview(ass, target, data["notes"][0]["start"]+intro+.5,
-                            picture, background_video, size, fit)
-                    outputs = [target]
+                elif task in ("preview", "clip"):
+                    from exports.render import FrameRange, RenderSpec, Cancelled
+                    spec = RenderSpec.from_args(size, fps, duration, intro, fit)
+                    default = min(data["notes"][0]["start"]+intro+.5, (spec.frames-1)/fps)
+                    start = float(self.preview_options.get("start", default))
+                    length = float(self.preview_options.get("seconds", 5))
+                    if not 0 < length <= 10:
+                        raise ValueError("样片时长应在 0 到 10 秒之间。")
+                    span = FrameRange.select(spec, start, length)
+                    if task == "preview":
+                        target = out / media.STYLE_PREVIEW
+                        preview(ass, target, start, picture, background_video, size, fit, fps, self.cancel_preview)
+                        outputs = [target]
+                    else:
+                        source = self.preview_options.get("source", "backing")
+                        track = video_preview.sources(doc,fields,data).get(source)
+                        if not track or not track.is_file():
+                            raise ValueError("所选音源不存在，请检查歌曲目录或先导出整曲混音。")
+                        if not self.clip_dir:
+                            self.clip_dir = tempfile.TemporaryDirectory(prefix="harmonica-clips-")
+                        key = secrets.token_hex(12)
+                        target = Path(self.clip_dir.name) / (key+".mp4")
+                        video(ass,track,target,duration,picture,intro=intro,background_video=background_video,
+                              size=size,fps=fps,fit=fit,clip=(start,length),cancel=self.cancel_preview,
+                              progress=lambda f:self.progress(f*100,label))
+                        with self.lock:
+                            if self.cancel_preview.is_set():
+                                target.unlink(missing_ok=True)
+                                raise Cancelled("已取消")
+                            self.clip = dict(url=f"/studio/clip?project={self.session}&v={key}", key=key,
+                                             start=span.first/fps, end=span.stop/fps, source=track.name,
+                                             size=size, fps=fps)
+                            for old in target.parent.glob("*.mp4"):
+                                if old != target:
+                                    try:
+                                        old.unlink()
+                                    except OSError:
+                                        pass  # Windows 播放器可能仍在读取上一段
+                        outputs = [f"{track.name} · {size} · {fps} fps"]
                 else:
                     options = dict(size=size, fps=fps, intro=intro,
                                    progress=lambda f: self.progress(100*(index+f)/len(tasks), label))
@@ -444,6 +497,7 @@ def serve(initial="", no_browser=False, *, desktop=False):
     static = static_files((
         ("/", "studio.html", "text/html; charset=utf-8"),
         ("/studio.js", "studio.js", "text/javascript; charset=utf-8"),
+        ("/video-preview.js", "video-preview.js", "text/javascript; charset=utf-8"),
         ("/studio.css", "studio.css", "text/css; charset=utf-8"),
         ("/transcribe", "transcribe.html", "text/html; charset=utf-8"),
         ("/transcribe.js", "transcribe.js", "text/javascript; charset=utf-8"),
@@ -475,6 +529,22 @@ def serve(initial="", no_browser=False, *, desktop=False):
                     with studio.lock:
                         state = studio.snapshot()
                     return self.send_json(200, state)
+                if url.path in ("/studio/clip", "/studio/timeline"):
+                    query = parse_qs(url.query)
+                    with studio.lock:
+                        if query.get("project") != [studio.session]:
+                            return self.send_error(404)
+                        if url.path == "/studio/timeline":
+                            out = studio.out()
+                            if not out:
+                                raise ValueError("请先打开工程。")
+                            return self.send_json(200, video_preview.describe(project.notes_path(out), studio.fields))
+                        if not studio.clip or query.get("v") != [studio.clip["key"]]:
+                            return self.send_error(404)
+                        path = Path(studio.clip_dir.name) / (studio.clip["key"]+".mp4")
+                        stream = path.open("rb")
+                    with stream:
+                        return video_preview.serve_clip(self, stream)
                 if url.path == "/studio/preview":
                     query = parse_qs(url.query)
                     with studio.lock:
@@ -519,7 +589,11 @@ def serve(initial="", no_browser=False, *, desktop=False):
                         studio.picker_lock.release()
                     return self.send_json(200, result)
                 with studio.lock:
-                    if self.path == "/studio/open":
+                    if self.path == "/studio/cancel-preview":
+                        if (data.get("project_id")==studio.session and studio.job and studio.job["running"]
+                                and studio.job["kind"] in ("preview","clip")):
+                            studio.cancel_preview.set()
+                    elif self.path == "/studio/open":
                         studio.select(data["folder"])
                         if data.get("reveal") is True:
                             open_local_path(Path(studio.fields["folder"]))
@@ -534,7 +608,7 @@ def serve(initial="", no_browser=False, *, desktop=False):
                         studio.update_fields(data.get("fields", {}))
                         studio.settings = settings
                         if self.path == "/studio/job":
-                            studio.launch(data["kind"], data.get("selected", []))
+                            studio.launch(data["kind"], data.get("selected", []), options=data.get("preview"))
                     elif self.path == "/studio/show-folder":
                         out = studio.out()
                         if not out or not out.is_dir():

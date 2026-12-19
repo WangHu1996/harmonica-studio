@@ -109,6 +109,78 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in result["state"]["takes"][0]["spans"]], [3])
         self.assertIsNone(self.project.active)
 
+    def test_recover_after_abrupt_process_exit(self):
+        import subprocess
+        key = "c"*24
+        # 子进程直接退出，不执行 close 或 finally，验证日志和系统锁确可用于重启恢复。
+        code = """
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+import numpy as np
+from web.recovery import Journal
+from web.review import practice_score
+from web.recordings import phrase_spans
+from core.project import read_project
+doc=Path(sys.argv[1])
+spans=phrase_spans(practice_score(read_project(doc)))
+log=Journal(doc.parent/'recordings',sys.argv[2],dict(rate=48000,zero=0,delay=0,created='test',spans=spans))
+log.append(SimpleNamespace(audio=np.full(48000,.5,dtype='float32'),position=48000,_sync=lambda:None))
+os._exit(0)
+"""
+        subprocess.run([sys.executable,"-c",code,str(self.doc),key],
+                       cwd=Path(__file__).resolve().parents[1]/"src",check=True)
+        self.assertEqual(self.request("state")["pending"][0]["id"],key)
+        saved = self.request("recover",id=key)
+        block,rate = self.request("take_segment",take=saved["added"],start=.1,end=.3,first=1,last=1)
+        self.assertEqual(len(block),9600)
+        np.testing.assert_array_equal(block,.5)
+
+    def test_legacy_mix_missing_fields(self):
+        self.project.save(dict(generation=0,takes=[],choices={},mix=dict(voice=-3,wet=22)))
+        mix = self.request("state")["state"]["mix"]
+        self.assertEqual((mix["threshold"],mix["ratio"],mix["voice"],mix["wet"]),(-18,1,-3,22))
+
+    def test_recovery_after_interruption_and_discard(self):
+        from web.recovery import Journal
+        from web.recordings import phrase_spans
+        spans = phrase_spans(practice_score(self.data))
+        samples = np.full(RATE, .23, dtype="float32")
+        meta = dict(rate=RATE, zero=0, delay=0., created="test", spans=spans)
+        for key in ["a"*24,"b"*24]:
+            journal = Journal(self.project.root,key,meta)
+            cap = SimpleNamespace(audio=samples,position=1234,_sync=lambda:None)
+            journal.append(cap)
+            self.assertNotIn(key,[r["id"] for r in self.request("state")["pending"]])
+            cap.position = RATE
+            journal.append(cap)
+            journal.close()
+        self.project = RecordingProject(self.doc,None,practice_score)
+        self.assertEqual(len(self.request("state")["pending"]),2)
+        audio,rate = sf.read(io.BytesIO(self.request("listen_recovery",id="a"*24)))
+        np.testing.assert_array_equal(audio,samples)
+        self.request("discard_recovery",id="b"*24)
+        result = self.request("recover",id="a"*24)
+        self.assertEqual(len(result["state"]["takes"]),1)
+        self.assertEqual(result["state"]["choices"],{})
+        self.assertEqual(self.request("state")["pending"],[])
+
+    def test_native_practice_analysis_survives_save_and_calibration(self):
+        from audio import engine
+        if not engine.available():
+            self.skipTest("需要原生音高分析")
+        raw = np.sin(np.arange(60000)*440*2*np.pi/44100).astype("float32")
+        frames = engine.pitch_frames(raw,44100)
+        self.project.remember("test",raw,44100,5000,frames,1)
+        result = self.request("save_practice",temporary="test",first=1,last=1)
+        key = result["added"]
+        with patch("audio.engine.pitch_frames",side_effect=AssertionError("重复分析")):
+            first = self.request("analysis",take=key,first=1,last=1)
+            self.assertEqual(first["frames"][0],(frames[0][0]-5000,*frames[0][1:]))
+            self.request("adjust",take=key,delay=10,generation=1)
+            adjusted = self.request("analysis",take=key,first=1,last=1)
+            self.assertEqual(adjusted["frames"][0][0],first["frames"][0][0]-441)
+
     def test_take_selection_reopen_and_export(self):
         first = self.request("upload", np.full(RATE*2, .2, dtype="float32"), rate=RATE)
         second = self.request("upload", np.full(22050, .5, dtype="float32"), rate=44100, first=2, last=2)

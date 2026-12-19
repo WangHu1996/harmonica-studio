@@ -93,3 +93,43 @@ test("取消等待中的播放只释放旧会话，声卡启动失败切回浏�
   assert.equal(await next,null);
   assert.equal(api.enabled(),false);
 });
+
+test("手动停止等在途轮询返回，按序消费尾块", async () => {
+  let resolve;
+  const calls = [], chunks = [];
+  const {api,poll} = playback(async body=>{
+    calls.push(body.action);
+    if (body.action==="poll") return new Promise(r=>resolve=r);
+    if (body.action==="finish") return {running:false,capture:{start:512,end:1024}};
+    return {session:"mic",running:true};
+  });
+  const player = await api.play({},2);
+  player.capture = c=>chunks.push(c.start);
+  poll();
+  const done = player.finish();
+  assert.deepEqual(calls,["play","poll"]);
+  resolve({running:true,capture:{start:0,end:512}});
+  await done;
+  assert.deepEqual(chunks,[0,512]);
+  assert.equal(player.finished,true);
+});
+
+test("同键按下与松开严格有序，另一个键不被阻塞", async () => {
+  let release;
+  const events = [];
+  const {api} = playback(async body=>{
+    if (body.action==="key") {
+      events.push([body.key,body.pitch]);
+      if (body.seq===1) await new Promise(r=>release=r);
+    }
+    return {session:"keys",running:true};
+  });
+  const player = await api.play({},2);
+  player.key(1,69).release();
+  player.key(2,70);
+  await new Promise(setImmediate);
+  assert.deepEqual(events,[[1,69],[2,70]]);
+  release();
+  await new Promise(setImmediate);
+  assert.deepEqual(events[2],[1,0]);
+});

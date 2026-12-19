@@ -34,6 +34,27 @@ class RhythmPriorTests(unittest.TestCase):
             else:
                 self.assertEqual(notes, self.make_notes(starts, .06))
 
+    def test_resource_and_legacy_discovery_excludes_backups_and_duplicates(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from audio.evaluate_timing import samples, export
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder, pitch in [("ACG/song",60),("ACG/song/backups/test",61),
+                                  ("old/自动出谱",62),("copy/out",60)]:
+                path = root/folder
+                path.mkdir(parents=True)
+                data = dict(duration=1.,beat_seconds=.5,beat_phase=0,rhythm_zero=0,
+                            calibrated=True,calibrated_phrases=[1],layout=dict(font_size=72),
+                            notes=[dict(phrase=1,start=0.,end=.5,pitch=pitch,label="1",beat_start=0,beats=1)])
+                (path/"notes.json").write_text(json.dumps(data),encoding="utf8")
+                (path/"melody.mid").write_bytes(export(data))
+            songs = samples(root)
+            self.assertEqual({gold[0][0] for _,_,gold in songs},{60,62})
+            self.assertEqual(len(songs),2)
+            self.assertFalse(list(root.rglob("render.json")))
+
     def test_scoring_counts_insertions_deletions_and_note_ends(self):
         gold = [(60, 0., .25), (60, .25, .5), (62, .5, 1.)]
         pred = [(60, .01, .20), (60, .02, .23), (62, .55 - 1e-8, .8)]

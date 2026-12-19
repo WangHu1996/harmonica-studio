@@ -3,7 +3,7 @@
 const el = id => document.getElementById(id);
 const onExport = location.pathname === '/export';
 const jobs = {
-  midi: '生成 MIDI', csv: '导出 CSV', preview: '样式预览', sheet_png: '导出简谱 PNG',
+  midi: '生成 MIDI', csv: '导出 CSV', preview: '样式预览', clip:'带声样片', sheet_png: '导出简谱 PNG',
   sheet: '导出简谱 PDF', video: '导出伴奏视频', record: '导出录音视频',
   alpha: '导出透明字幕', export: '一键导出'
 };
@@ -108,7 +108,7 @@ function renderFiles(busy) {
   el('files').replaceChildren(...rows);
   if (preview && el('preview').getAttribute('src') !== preview) el('preview').src = preview;
   if (!preview) el('preview').removeAttribute('src');
-  el('preview').hidden = !preview;
+
 }
 
 function render() {
@@ -140,11 +140,12 @@ function render() {
   el('midiState').dataset.status = changedOut ? '' : calibrated ? 'calibrated' : midi ? 'exists' : '';
   setLink('reviewTab', busy || changedOut ? null : review);
   setLink('practiceTab', busy || changedOut ? null : practice);
-  exportChecks.find(input => input.value === 'record').disabled = !record_exists;
+  const hasRecord = record_exists || el('useMix').checked;
+  exportChecks.find(input => input.value === 'record').disabled = !hasRecord;
   for (const button of jobButtons) {
     const name = button.dataset.job;
     button.disabled = busy || (name === 'midi' ? !folder_exists || (calibrated && !changedOut) :
-      !ready || changedOut || (name === 'record' && !record_exists) ||
+      !ready || changedOut || (name === 'record' && !hasRecord) ||
       (name === 'export' && !selectedExports().length));
     if (name === 'midi') button.textContent = !changedOut && (midi || ready) ? '重新生成 MIDI' : '生成 MIDI';
   }
@@ -163,6 +164,7 @@ function render() {
     el('logBox').hidden = !logs;
   }
   renderFiles(busy);
+  if (onExport) VideoPreview.update(state);
 }
 
 async function perform(action) {
@@ -265,7 +267,7 @@ function startJob(kind) {
     return;
   }
   perform(async () => {
-    state = await request('job', {...values, kind, selected});
+    state = await request('job', {...values, kind, selected,project_id:state.project_id,preview:VideoPreview.options()});
     applySavedPaths();
   });
 }

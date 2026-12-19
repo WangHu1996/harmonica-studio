@@ -1,6 +1,5 @@
 """原生音频引擎适配层。设备枚举和打开交给 sounddevice，实时回调直接运行 C++。"""
 import os
-import base64
 from core.timeline import Timeline
 from dataclasses import dataclass
 
@@ -90,6 +89,21 @@ def monitor(core, fx):
         ("threshold", -18), ("ratio", 1), ("wet", 0), ("decay", 1.5), ("predelay", 0))))
 
 
+WINDOW = 2048
+HOP = 512
+ANALYSIS_VERSION = 1
+
+
+def pitch_frames(samples, rate, first=0):
+    """以原始采样率、窗口中心帧标记音高。练习实时与已保存录音共用。"""
+    frames = []
+    for i in range(first, len(samples)-WINDOW+1, HOP):
+        window = samples[i:i+WINDOW]
+        level = float(np.sqrt(np.mean(window**2)))
+        frames.append((i+WINDOW//2, pitch(window, rate) or None, level))
+    return frames
+
+
 class Player:
     """一个播放会话只有一个声卡时钟。控制线程按帧定位，回调在下个缓冲块边界执行。"""
     def __init__(self, tracks, seconds, start, profile, *, device=None, keyboard=None, fx=None):
@@ -146,16 +160,10 @@ class Player:
         # 按写指针增量传输，轮询抖动不会改变采样落点。音高窗 2048，步长 512。
         end = self.engine.status()["position"]
         samples = self.engine.samples
-        frames = []
-        while self.analyzed+2048 <= end:
-            i = self.analyzed
-            window = samples[i:i+2048]
-            level = float(np.sqrt(np.mean(window**2)))
-            frames.append((i+1024, pitch(window, self.rate) or None, level))
-            self.analyzed += 512
+        frames = pitch_frames(samples[:end], self.rate, self.analyzed)
+        self.analyzed += len(frames)*HOP
         start, self.sent = self.sent, end
-        return dict(start=start, rate=self.rate, frames=frames,
-                    pcm=base64.b64encode(samples[start:end].tobytes()).decode("ascii"))
+        return dict(start=start, end=end, rate=self.rate, frames=frames)
 
     def close(self):
         try:

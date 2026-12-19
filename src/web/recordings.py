@@ -7,8 +7,11 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
+import soundfile as sf
+from audio import engine
 
 from audio import native_capture
+from . import recovery
 from audio.pcm import MIX_RATE as RATE, read_take, stereo, wav
 from audio.recording import assemble, impulse, mixdown, settings
 from core.project import calibration_state
@@ -62,10 +65,66 @@ class RecordingProject:
         self.manifest = self.root / "recording.json"
         self.lock = threading.RLock()
         self.active = None
+        self.practice = None
+
+    def remember(self, token, raw, rate, zero, frames, speed):
+        with self.lock:
+            self.practice = dict(token=token, samples=raw[zero:], rate=rate, zero=zero, frames=frames, speed=speed)
+
+    def practice_audio(self, token):
+        with self.lock:
+            if not self.practice or self.practice["token"] != token:
+                raise ValueError("本次练习已被替换，请重新录制")
+            return self.practice
+
+    def analysis_path(self, key):
+        return self.take_path(key).with_suffix(".pitch.npz")
+
+    def save_frames(self, key, rate, frames):
+        # 派生缓存损坏或写入失败时可从浮点 WAV 重建，不能影响录音保存。
+        from core.store import atomic_output
+        try:
+            stat = self.take_path(key).stat()
+            rows = np.asarray(frames, dtype=np.float64).reshape(-1, 3)
+            with atomic_output(self.analysis_path(key), "wb") as stream:
+                np.savez_compressed(stream, rows=rows, version=engine.ANALYSIS_VERSION, rate=rate,
+                                    stamp=stat.st_mtime_ns, size=stat.st_size)
+        except (OSError, ValueError):
+            pass
+
+    def analyze(self, item, spans):
+        import zipfile
+        if not engine.available() or not all(p in item["spans"] for p in spans):
+            raise ValueError("无法分析该选区")
+        key, rate = item["id"], item["rate"]
+        path = self.take_path(key)
+        stat = path.stat()
+        try:
+            with np.load(self.analysis_path(key), allow_pickle=False) as cached:
+                if (int(cached["version"]) != engine.ANALYSIS_VERSION or int(cached["rate"]) != rate
+                        or int(cached["stamp"]) != stat.st_mtime_ns or int(cached["size"]) != stat.st_size):
+                    raise ValueError("缓存过期")
+                rows = cached["rows"]
+                if rows.ndim != 2 or rows.shape[1] != 3:
+                    raise ValueError("缓存格式无效")
+                frames = [(int(i), None if np.isnan(p) else float(p), float(v)) for i,p,v in rows]
+        except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
+            samples, actual = sf.read(path, dtype="float32")
+            if actual != rate or samples.ndim != 1:
+                raise ValueError("录音采样率或通道不符")
+            frames = engine.pitch_frames(samples, rate)
+            self.save_frames(key, rate, frames)
+        origin = spans[0]["start"]-item["spans"][0]["start"]+item["lead"]+item["delay"]/1000
+        zero = round(origin*rate)
+        duration = spans[-1]["end"]-spans[0]["start"]
+        return dict(rate=rate, hop=engine.HOP, frames=[(i-zero, p, v) for i,p,v in frames
+                    if -.24*rate <= i-zero <= (duration+.45)*rate])
 
     def read(self):
         if self.manifest.exists():
-            return json.loads(self.manifest.read_text(encoding="utf-8"))
+            state = json.loads(self.manifest.read_text(encoding="utf-8"))
+            state["mix"] = settings(state.get("mix", {}))
+            return state
         return dict(version=1, generation=0, takes=[], choices={}, mix=settings({}))
 
     def save(self, state):
@@ -84,7 +143,7 @@ class RecordingProject:
             raise ValueError("录音已不存在，请刷新页面。")
         return item
 
-    def add_take(self, state, spans, samples, rate, lead, delay, source, overruns=0):
+    def add_take(self, state, spans, samples, rate, lead, delay, source, overruns=0, recovery_id=None):
         if not len(samples) or not np.isfinite(samples).all():
             raise ValueError("没有可保存的录音")
         end = spans[0]["start"] + len(samples)/rate-lead-delay/1000
@@ -95,6 +154,8 @@ class RecordingProject:
         item = dict(id=key, created=time.strftime("%m-%d %H:%M:%S"), source=source, rate=rate,
                     lead=lead, delay=delay, spans=covered, overruns=overruns,
                     peak=float(np.abs(samples).max()), length=len(samples)/rate)
+        if recovery_id:
+            item["recovery"] = recovery_id
         path = self.take_path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_binary(path, wav(samples, rate=rate))
@@ -123,6 +184,25 @@ class RecordingProject:
             result[a-first:b-first] = samples[a-origin:b-origin]
         return wav(result)
 
+    def take_segment(self, item, spans, start, end):
+        """按文件原采样率读取回听区间，避免点一个音也要转换整曲和编解码 WAV。"""
+        if not all(p in item["spans"] for p in spans):
+            raise ValueError("录音版本不覆盖当前选区")
+        rate = item["rate"]
+        offset = spans[0]["start"]-item["spans"][0]["start"]+item["lead"]+item["delay"]/1000
+        first = round((offset+start)*rate)
+        count = round((end-start)*rate)
+        if not 0 < count <= (spans[-1]["end"]-spans[0]["start"]+3)*rate:
+            raise ValueError("回听范围无效")
+        data = np.zeros(count, dtype="float32")
+        with sf.SoundFile(self.take_path(item["id"])) as source:
+            if source.channels != 1 or source.samplerate != rate:
+                raise ValueError("录音采样率或通道不符")
+            if first < len(source) and first+count > 0:
+                source.seek(max(0, first))
+                source.read(out=data[max(0, -first):])
+        return data, rate
+
     def dry(self, state, spans, duration):
         def load(key):
             return self.read_audio(self.find(state, key))
@@ -142,16 +222,31 @@ class RecordingProject:
             start=spans[0]["start"], end=spans[-1]["end"], beat=beat, volume=bounded(req.get("volume", .65), 0, 1.5))
         session = secrets.token_hex(12)
         self.active = dict(session=session, capture=capture, measuring=measuring, delay=delay, spans=spans)
+        if not measuring:
+            try:
+                info = dict(rate=config["rate"], zero=capture.zero, device=config, spans=spans,
+                            delay=delay, created=time.strftime("%m-%d %H:%M:%S"))
+                self.active["journal"] = recovery.Journal(self.root, session, info)
+            except BaseException:
+                self.cancel()
+                raise
         # 浏览器异常退出也要释放设备，不依赖页面的最后一个请求。
         threading.Thread(target=self.watch, args=(session,), daemon=True).start()
         return dict(session=session, lead=capture.lead)
 
     def watch(self, session):
         while True:
-            time.sleep(2)
+            time.sleep(.5)
             with self.lock:
                 if not self.active or self.active["session"] != session:
                     return
+                journal = self.active.get("journal")
+                if journal:
+                    try:
+                        journal.append(self.active["capture"])
+                    except OSError:
+                        self.cancel()
+                        return
                 if self.active["capture"].expired():
                     self.cancel()
                     return
@@ -160,7 +255,14 @@ class RecordingProject:
         with self.lock:
             if self.active:
                 job, self.active = self.active, None
-                job["capture"].close()
+                journal = job.get("journal")
+                try:
+                    job["capture"].close()
+                    if journal:
+                        journal.append(job["capture"])
+                finally:
+                    if journal:
+                        journal.close()
 
     def native_poll(self, req):
         job = self.active
@@ -180,7 +282,7 @@ class RecordingProject:
             return dict(delay=cap.measured_delay())
         captured = cap.result()
         with ExitStack() as stack:
-            # 停录后无法重新采集。短暂占锁时等待，长时间占锁则另存原始音频供恢复。
+            # 短暂占锁时等待，长时间占锁则保留分段日志供下次恢复。
             for retry in range(31):
                 try:
                     stack.enter_context(project_lock(self.doc.parent))
@@ -188,16 +290,39 @@ class RecordingProject:
                 except BlockingIOError:
                     if retry == 30:
                         self.root.mkdir(exist_ok=True)
-                        recovery = self.root / f"待恢复-{job['session']}.wav"
-                        write_binary(recovery, wav(captured.samples, rate=captured.rate))
-                        raise ValueError(f"工程仍被占用，含倒数段的原始录音已另存到 {recovery}")
+                        raise ValueError("工程仍被占用，录音已暂存，请刷新版本列表恢复。")
                     time.sleep(.1)
             # 录制期间若其他窗口改了 MIDI，仍按开始录制时的乐句保存原始音频。
             # 采用和拼接时会再核对乐句时间，避免覆盖新校准。
             delay = job["delay"]
             samples, lead = captured.take()
-            return self.add_take(self.read(), job["spans"], samples, captured.rate, lead, delay,
-                                 "声卡", captured.overruns)
+            state = self.read()
+            if any(t.get("recovery") == job["session"] for t in state["takes"]):
+                raise ValueError("录音已由其他窗口恢复，请刷新列表")
+            result = self.add_take(state, job["spans"], samples, captured.rate, lead, delay,
+                                   "声卡", captured.overruns, job["session"])
+            if "journal" in job:
+                recovery.discard(job["journal"].folder)
+            return result
+
+    def recover(self, req, state, spans):
+        key = req["id"]
+        with recovery.open_log(self.root, key) as (folder, info, raw):
+            action = req["action"]
+            if action == "listen_recovery":
+                return wav(recovery.read_samples(raw), rate=info["rate"])
+            result = dict(state=state)
+            if action == "recover":
+                if any(t.get("recovery") == key for t in state["takes"]):
+                    raise ValueError("这段录音已恢复，请刷新版本列表")
+                if not all(span in spans for span in info["spans"]):
+                    raise ValueError("谱面时间已变，保留恢复文件。请还原录制时的工程后再恢复。")
+                audio = native_capture.CapturedAudio(recovery.read_samples(raw), info["rate"], info["zero"], 0)
+                samples, lead = audio.take()
+                result = self.add_take(state, info["spans"], samples, audio.rate, lead,
+                                       info["delay"], "恢复", recovery_id=key)
+        recovery.discard(folder)
+        return result
 
     def request(self, req, payload=None):
         with self.lock:
@@ -223,9 +348,26 @@ class RecordingProject:
                 selected = spans[first-1:last]
                 state = self.read()
                 if action == "state":
-                    return dict(state=state)
+                    return dict(state=state, pending=recovery.pending(self.root, state))
+                if action in ("listen_recovery", "recover", "discard_recovery"):
+                    return self.recover(req, state, spans)
                 if action in ("start", "calibrate"):
                     return self.native_start(req, selected, data["beat_seconds"])
+                if action == "take_segment":
+                    return self.take_segment(self.find(state, req["take"]), selected, req["start"], req["end"])
+                if action == "analysis":
+                    return self.analyze(self.find(state, req["take"]), selected)
+                if action in ("practice_audio", "save_practice"):
+                    clip = self.practice_audio(req["temporary"])
+                    if action == "practice_audio":
+                        return wav(clip["samples"], rate=clip["rate"])
+                    if clip["speed"] != 1:
+                        raise ValueError("只有原速练习可保存为版本")
+                    rate = clip["rate"]
+                    result = self.add_take(state, selected, clip["samples"], rate, 0., 0., "练习")
+                    self.save_frames(result["added"], rate, [(i-clip["zero"],p,v) for i,p,v in clip["frames"]])
+                    self.practice = None
+                    return result
                 if action == "upload":
                     rate = int(req["rate"])
                     audio = np.frombuffer(payload, dtype="<f4")
@@ -260,6 +402,7 @@ class RecordingProject:
                     state["takes"].remove(item)
                     self.save(state)
                     self.take_path(item["id"]).unlink(missing_ok=True)
+                    self.analysis_path(item["id"]).unlink(missing_ok=True)
                     return dict(state=state)
                 elif action == "adjust":
                     item = self.find(state, req["take"])

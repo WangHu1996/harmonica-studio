@@ -2,7 +2,7 @@
 namespace NativeAudio {
   type Params = Record<string, unknown>;
   type Reply = { session?: string; running: boolean; position?: number; overruns?: number; capture?: Capture };
-  type Capture = {pcm:string; start:number; rate:number; frames:[number,number|null,number][]};
+  type Capture = {zero:number; temporary?:string; start:number; end:number; rate:number; frames:[number,number|null,number][]};
   type Send = (body: Params) => Promise<Reply>;
   let send: Send;
   let current: Transport | null = null;
@@ -32,15 +32,41 @@ namespace NativeAudio {
   export class Transport {
     private clock: Timeline.PlaybackClock;
     private timer = 0;
+    private inFlight?: Promise<void>;
+    private finishing = false;
+    private schedule() {
+      this.timer = window.setTimeout(() => this.inFlight = this.poll(), 50);
+    }
+    async finish() {
+      if (this.done || this.finishing) return;
+      this.finishing = true;
+      clearTimeout(this.timer);
+      // 先消费在途响应，再让后端停止采集并返回最后一块，避免重叠或漏帧。
+      await this.inFlight;
+      if (this.done) return;
+      try {
+        const last = await send({action:"finish",session:this.session});
+        if (last.capture) this.capture?.(last.capture);
+        this.done = true;
+      } catch (error) {
+        this.stop();
+        throw error;
+      }
+    }
     private sequence = 0;
+    private keyRequests = new Map<number,Promise<void>>();
     capture?: (chunk:Capture)=>void;
     monitor?: ()=>Params;
     // 键盘事件立即发送，不等 50 ms 的进度轮询。
     key(key:number,pitch:number) {
       const emit = (note:number) => {
         if (this.done) return;
-        void send({action:"key",session:this.session,key,pitch:note,seq:++this.sequence})
-          .catch(error=>{ console.warn(error); this.stop(); });
+        // 同一个键的请求按顺序发出，不同键互不等待，避免松键抢在按键之前被处理。
+        const seq = ++this.sequence;
+        const request = (this.keyRequests.get(key) ?? Promise.resolve()).then(async () => {
+          if (!this.done) await send({action:"key",session:this.session,key,pitch:note,seq});
+        }).catch(error=>{ console.warn(error); this.stop(); });
+        this.keyRequests.set(key, request);
       };
       emit(pitch);
       return {release:()=>emit(0)};
@@ -52,7 +78,7 @@ namespace NativeAudio {
     constructor(session: string, initial: number, private readonly end: number) {
       this.session = session;
       this.clock = new Timeline.PlaybackClock(initial, performance.now());
-      this.timer = window.setTimeout(() => this.poll(), 50);
+      if (!this.finishing) this.schedule();
     }
     get finished() { return this.done; }
     // 视觉时钟可能领先最后一个输出缓冲。等声卡确认结束再让页面停止或循环。
@@ -77,7 +103,7 @@ namespace NativeAudio {
         if (!status.running) { this.done = true; return; }
         if (id === this.seekId && changes.seek === undefined && status.position !== undefined)
           this.clock.sync(status.position, performance.now());
-        this.timer = window.setTimeout(() => this.poll(), 50);
+        if (!this.finishing) this.schedule();
       } catch (error) {
         if (this.done) return;
         selector.value = "web";

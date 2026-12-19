@@ -155,10 +155,14 @@ public:
     }
 };
 
-// 每键只接收最新序号。即使 HTTP 请求乱序，松键也不会被过期按键覆盖。
+// 每键单生产者（控制线程）/单消费者（声卡）环形队列。保留短按的两个边沿。
+// 队列溢出时下一次回调清空积压并执行松键，避免持续发声。
 struct Key {
-    std::atomic<std::uint64_t> command{0};
-    std::uint64_t seen = 0;
+    std::array<int,64> events{};
+    std::atomic<unsigned> head{0}, tail{0};
+    std::atomic<bool> overflow{false};
+    unsigned sequence = 0;
+    int minimum = 0;
     double phase = 0, step = 0;
     int region = 0;
     float volume = 0;
@@ -171,25 +175,46 @@ struct Keyboard {
     bool sustain = false;
     void event(int key, int pitch, unsigned seq) {
         if (key<1 || key>6 || pitch<0 || pitch>127 || !seq) throw std::invalid_argument("Invalid key");
-        auto& slot = keys[key-1].command;
-        if ((slot.load()>>8) < seq) slot.store((std::uint64_t(seq)<<8) | pitch);
+        auto& k = keys[key-1];
+        if (seq <= k.sequence) return;
+        k.sequence = seq;
+        unsigned end = k.tail.load(std::memory_order_relaxed);
+        if (end-k.head.load(std::memory_order_acquire) >= k.events.size()) {
+            k.overflow.store(true);
+            return;
+        }
+        k.events[end%k.events.size()] = pitch;
+        k.tail.store(end+1, std::memory_order_release);
     }
     void process(float* out, int channels, int rate, std::int64_t count) noexcept {
         for (auto& k : keys) {
-            auto cmd = k.command.load();
-            if (cmd!=k.seen) {
-                k.seen = cmd;
-                int note = int(cmd & 255);
-                k.held = note!=0;
-                if (k.held) {
-                    k.phase = 0;
-                    k.volume = 0;
-                    k.region = std::clamp((note-18)/12,0,7);
-                    int root = bank.empty() ? 69 : 24+12*k.region;
-                    k.step = std::exp2((note-root)/12.) * speed * (bank.empty()?440:48000) / rate;
-                }
+            if (k.overflow.exchange(false)) {
+                k.head.store(k.tail.load());
+                k.held = false;
+                k.minimum = 0;
             }
-            for (std::int64_t i=0; i<count && (k.held || k.volume>0); ++i) {
+            unsigned next = k.head.load(std::memory_order_relaxed);
+            const unsigned end = k.tail.load(std::memory_order_acquire);
+            for (std::int64_t i=0; i<count; ++i) {
+                if (!k.minimum && next!=end) {
+                    int note = k.events[next++%k.events.size()];
+                    k.head.store(next, std::memory_order_release);
+                    k.held = note!=0;
+                    if (note) {
+                        // 只延长听觉包络，判定仍使用浏览器按下和释放的原始时刻。
+                        k.minimum = rate/80;
+                        k.phase = 0;
+                        k.volume = 0;
+                        k.region = std::clamp((note-18)/12,0,7);
+                        int root = bank.empty() ? 69 : 24+12*k.region;
+                        k.step = std::exp2((note-root)/12.) * speed * (bank.empty()?440:48000) / rate;
+                    }
+                }
+                if (k.minimum) --k.minimum;
+                if (!k.held && !k.volume) {
+                    if (next==end) break;
+                    continue;
+                }
                 k.volume = std::clamp(k.volume + (k.held?160.f:-32.f)/rate,0.f,1.f);
                 float sample;
                 if (bank.empty()) {

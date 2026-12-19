@@ -46,7 +46,20 @@ def write_json(path, value):
 
 
 def write_project(path, data):
-    write_json(path, order_project(data))
+    # 调用方持有工程锁。先保留旧排版，再替换时间工程；失败只回滚本次创建的文件。
+    from . import project, render_settings
+    path = Path(path)
+    created = False
+    if path.is_file() and not (path.parent / render_settings.RENDER_FILE).exists():
+        _, layout = project.migrate(json.loads(path.read_text(encoding="utf-8-sig")))
+        if layout is not None:
+            created = render_settings.adopt_legacy(path.parent, layout)
+    try:
+        write_json(path, order_project(data))
+    except BaseException:
+        if created:
+            (path.parent / render_settings.RENDER_FILE).unlink(missing_ok=True)
+        raise
 
 
 def write_binary(path, payload):

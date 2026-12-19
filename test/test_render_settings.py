@@ -81,6 +81,11 @@ class LegacyMigrationTest(unittest.TestCase):
             self.assertEqual(data["format_version"], project.FORMAT_VERSION)
             self.assertNotIn("layout", data)
             saved = render_settings.load(out)
+            self.assertFalse((out / "render.json").exists())
+            from core.store import write_project
+            write_project(out / "notes.json", data)
+            self.assertTrue((out / "render.json").exists())
+            self.assertEqual(render_settings.load(out), saved)
             self.assertEqual(saved["layout"]["font_size"], 72)
             self.assertEqual(saved["layout"]["y"], 850)
             self.assertTrue(saved["badge"])
@@ -90,6 +95,23 @@ class LegacyMigrationTest(unittest.TestCase):
             render_settings.save(out, saved)
             project.read_project(out / "notes.json")
             self.assertEqual(render_settings.load(out)["layout"]["font_size"], 80)
+
+    def test_read_without_writing_and_failed_save_rollback(self):
+        from core import store
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.write(out, self.LEGACY)
+            doc = out / "notes.json"
+            raw = doc.read_bytes()
+            with patch.object(render_settings,"save",side_effect=AssertionError("只读")):
+                data = project.read_project(doc)
+                self.assertTrue(render_settings.load(out)["badge"])
+            with patch.object(store,"write_json",side_effect=OSError("模拟磁盘故障")):
+                with self.assertRaises(OSError):
+                    store.write_project(doc,data)
+            self.assertFalse((out/"render.json").exists())
+            self.assertEqual(doc.read_bytes(),raw)
 
     def test_unversioned_is_treated_as_v1_0(self):
         with tempfile.TemporaryDirectory() as tmp:

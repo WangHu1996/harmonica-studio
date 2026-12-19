@@ -49,7 +49,7 @@ class LayerTests(unittest.TestCase):
 
     def test_audio_delay_only_when_intro(self):
         # 本机配置的老版 FFmpeg 的 adelay 不接受 0 延迟：片头为零时不能出现 adelay。
-        self.assertIn("adelay=19200S,", render.audio_filter(self.spec(intro=.4)))
+        self.assertIn("adelay=19200S|19200S,", render.audio_filter(self.spec(intro=.4)))
         plain = render.audio_filter(self.spec(intro=0))
         self.assertNotIn("adelay", plain)
         self.assertIn("atrim=end_sample=72000", plain)

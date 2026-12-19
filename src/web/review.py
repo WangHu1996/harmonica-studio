@@ -408,7 +408,7 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                         raise ValueError("录音请求格式无效")
                     if self.path == "/engine":
                         return self.send_json(200, player.request(request))
-                    if request["action"] == "mix_input":
+                    if request["action"] in ("mix_input", "take_segment"):
                         raise ValueError("无效的录音请求")
                     if request["action"] in ("start", "calibrate"):
                         # 打开双工设备前原子地释放输出流，防止并发试听抢占设备。

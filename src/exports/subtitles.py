@@ -6,13 +6,11 @@
 import math
 from core.timeline import Timeline
 import shutil
-import subprocess
 import tempfile
 from itertools import groupby
 from fractions import Fraction
 from pathlib import Path
 
-from core.ffmpeg import NO_WINDOW
 
 
 from .fonts import (DEFAULT_SCORE_FONT, SCORE_FONT, SCORE_FONTS,
@@ -307,7 +305,7 @@ def make_ass(data, lead, fade, layout=None):
     return compact_ass(groups, schedule, data, settings)
 
 
-from .render import (ASS_FILTER, RenderSpec, decode_audio, fit_chain as _fit_chain,
+from .render import (ASS_FILTER, RenderSpec, FrameRange, Cancelled, decode_audio, fit_chain as _fit_chain,
                      fit_name as _fit_name, opaque_command, run_with_progress as _run_with_progress,
                      score_channel_command, still_command, tile_image as _tile_image)
 
@@ -326,7 +324,7 @@ def _stage_ass(ass, work):
 
 def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
           preview=False, background_video=None, png=False, size="1920x1080", fps=30,
-          fit="cover", progress=None):
+          fit="cover", progress=None, clip=None, cancel=None):
     """Burn the score. alpha/preview renders a transparent score-only channel; otherwise an opaque MP4."""
     output = output.resolve()
     spec = RenderSpec.from_args(size=size, fps=fps, duration=duration, intro=intro, fit=fit)
@@ -346,25 +344,35 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
                 target = "alpha.webm" if preview else "alpha.mov"
                 (Path(work) / target).replace(output)
             return
-        decode_audio(backing, work)
+        span = FrameRange.select(spec,*clip) if clip else None
+        # 只解码到样片终点，保留重采样滤波器的边界余量。
+        until = max(.1, span.stop/spec.fps - intro + .1) if span else None
+        decode_audio(backing, work, cancel, until)
         _run_with_progress(opaque_command(work, spec, background=background,
-                                          background_video=background_video),
-                           duration + intro, progress, work)
+                                          background_video=background_video, span=span),
+                           (span.stop-span.first)/spec.fps if span else duration+intro, progress, work, cancel)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("预览已取消")
         # 只有 FFmpeg 完整退出才替换目标视频；渲染中的半成品位于临时目录。
         (Path(work) / "complete.mp4").replace(output)
 
 
 def preview(ass, output, time, background=None, background_video=None, size="1920x1080",
-            fit="cover"):
+            fit="cover", fps=30, cancel=None):
     """Render one frame of the score for a quick look at the current style."""
     output = output.resolve()
-    spec = RenderSpec.from_args(size=size, fps=30, duration=0., intro=0., fit=fit)
+    spec = RenderSpec.from_args(size=size, fps=fps, duration=0., intro=0., fit=fit)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         _stage_ass(ass, work)
-        subprocess.run(still_command(work, spec, time=time, background=background,
+        _run_with_progress(still_command(work, spec, time=time, background=background,
                                      background_video=background_video),
-                       cwd=work, check=True, **NO_WINDOW)
-        (Path(work) / "preview.png").replace(output)
+                       0, None, work, cancel)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("预览已取消")
+        result = Path(work) / "preview.png"
+        if not result.is_file():
+            raise ValueError("未生成静帧，请检查背景素材和预览时间。")
+        result.replace(output)
 
 
 def badge_event(data, end_seconds, layout=None):

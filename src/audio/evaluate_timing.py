@@ -53,25 +53,40 @@ def export(data):
 
 def samples(folder):
     result = []
-    for doc in sorted(folder.glob("*/自动出谱/notes.json")):
+    # 新库按分类/歌曲入库，旧库可能把定稿单独存放在 out 或自动出谱。
+    from core.project import source_dir, output_dir
+    seen = set()
+    for doc in sorted(folder.rglob("notes.json")):
+        if any(part.lower() in {"backups", "recordings", ".git", ".venv"} for part in doc.relative_to(folder).parts):
+            continue
+        song = source_dir(doc.resolve())
+        if output_dir(song, "") != doc.parent.resolve() or not doc.with_name("melody.mid").is_file():
+            continue
         data = read_project(doc)
         if not calibration_state(data)[2]:
             continue
         gold = midi_notes(doc.with_name("melody.mid").read_bytes())
         if gold != midi_notes(export(data)):
             raise ValueError(f"{doc.parent} 的 MIDI 与校准工程不同，请确认哪份是定稿。")
-        result.append((doc.parents[1], data, gold))
+        signature = tuple(gold)
+        if signature not in seen:
+            seen.add(signature)
+            result.append((song, data, gold))
     return result
 
 
-def fresh_timing(folder):
+def timing_inputs(folder):
     # 与 auto 共用素材发现与声学对齐，关闭最后一步量化，两个方法共享同一次预测。
     args = SimpleNamespace(folder=folder, original=None, backing=None, score=None, background=None,
                            do="C4", score_on_original=False, source_shift="auto", bpm=None,
                            backing_shift="auto", quantize=False)
     args.score, args.original, args.backing, _ = resolve_inputs(args)
     args.same_timeline = args.original == args.backing
-    return align_recordings(args, {}, automatic=True)
+    return args
+
+
+def fresh_timing(folder):
+    return align_recordings(timing_inputs(folder), {}, automatic=True)
 
 
 def compare(raw, strength, gold, profile):
@@ -95,13 +110,20 @@ def evaluate_folder(root, save_profile=None):
     rows = []
     for i, (folder, _, gold) in enumerate(songs):
         profile = fit_profile([d for j, (_, d, _) in enumerate(songs) if j != i])
-        raw, strength = fresh_timing(folder)
+        try:
+            args = timing_inputs(folder)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"{folder.name} 跳过有谱评估，仍参与节奏统计。{exc}", flush=True)
+            continue
+        raw, strength = align_recordings(args, {}, automatic=True)
         old, new = compare(raw, strength, gold, profile)
         rows.append([*old, *new])
         print(f"{folder.name} ({len(gold)} 音) 起音 {old[0]:.1%} -> {new[0]:.1%}，"
               f"起止同时命中 {old[1]:.1%} -> {new[1]:.1%}", flush=True)
-    old_start, old_both, new_start, new_both = np.mean(rows, axis=0)
-    print(f"逐曲平均 F1（±50 ms） 起音 {old_start:.1%} -> {new_start:.1%}，"
+    print(f"已校准定稿 {len(songs)} 首，完成有谱评估 {len(rows)} 首。")
+    if rows:
+        old_start, old_both, new_start, new_both = np.mean(rows, axis=0)
+        print(f"逐曲平均 F1（±50 ms） 起音 {old_start:.1%} -> {new_start:.1%}，"
           f"起止同时命中 {old_both:.1%} -> {new_both:.1%}")
     if save_profile:
         profile = fit_profile([d for _, d, _ in songs])

@@ -180,6 +180,58 @@ class EngineTests(unittest.TestCase):
             stream.block(2048)
             np.testing.assert_array_equal(stream.block(512),0)
 
+    def test_short_tap_six_keys_and_overflow_release(self):
+        core = engine.AudioEngine(48000, 48000)
+        core.keyboard(*voices.keyboard(-1, STATIC_DIR / "midi_tones", 1))
+        stream = engine.open_stream(core, "output", channels=2)
+        stream.start()
+        for key in range(1,7):
+            core.key(key,60+key,1)
+            core.key(key,0,2)
+        self.assertGreater(abs(stream.block(512)).max(),.01)
+        stream.block(2048)
+        np.testing.assert_array_equal(stream.block(512),0)
+        for seq in range(3,104):
+            core.key(1,69 if seq%2 else 0,seq)
+        stream.block(2048)
+        np.testing.assert_array_equal(stream.block(512),0)
+
+    def test_slow_practice_replay_uses_recorded_speed_once(self):
+        from unittest.mock import Mock
+        recordings = Mock(active=None)
+        wave = np.arange(48000,dtype="float32")/48000
+        recordings.practice_audio.return_value = dict(rate=48000,samples=wave,speed=.5)
+        host = Playback(2.,recordings=recordings)
+        self.addCleanup(host.close)
+        host.request(dict(action="play",scene="practice_take",start=.125,end=.5,
+                          temporary="test",speed=.5,layer="off"))
+        np.testing.assert_array_equal(host.player.stream.block(512)[:,0],wave[12000:12512])
+
+    def test_manual_stop_drains_unpolled_frames(self):
+        from unittest.mock import Mock
+        recordings = Mock(active=None)
+        host = Playback(2., recordings=recordings)
+        self.addCleanup(host.close)
+        device = dict(input=0,output=1,channel=1,rate=48000,block=512)
+        with patch("audio.engine.duplex_settings",return_value=dict(channels=(1,2),samplerate=48000)):
+            session = host.request(dict(action="play",scene="microphone",start=-.5,end=1,
+                                         beat=.5,device=device,delay=.01))["session"]
+        stream = host.player.stream
+        stream.block(24000,np.zeros((24000,1),dtype="float32"))
+        first = host.request(dict(action="poll",session=session))["capture"]
+        self.assertNotIn("pcm",first)
+        tail = np.arange(2048,dtype="float32")[:,None]/2048
+        stream.block(2048,tail)
+        final = host.request(dict(action="finish",session=session))["capture"]
+        self.assertEqual((final["start"],final["end"]),(24000,26048))
+        token,raw,rate,zero,frames,speed = recordings.remember.call_args.args
+        self.assertEqual(token,final["temporary"])
+        self.assertEqual(zero,24480)
+        np.testing.assert_array_equal(raw[zero:],tail[480:,0])
+        self.assertEqual(len(frames),len(engine.pitch_frames(raw,rate)))
+        self.assertFalse(host.request(dict(action="finish",session=session))["running"])
+        recordings.remember.assert_called_once()
+
     def test_live_capture_incremental_and_final(self):
         host = Playback(1.)
         self.addCleanup(host.close)
