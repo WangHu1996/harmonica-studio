@@ -71,8 +71,7 @@ class ReviewAudioTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows 控制台行为")
     def test_preview_audio_uses_ffmpeg_without_console(self):
         pcm = np.sin(2 * np.pi * 440 * np.arange(RATE) / RATE).astype("<f4").tobytes()
-        with patch("audio.alignment.ffmpeg", return_value="ffmpeg"), \
-                patch("audio.pitch_only.ffmpeg", return_value="ffmpeg"), \
+        with patch("audio.pcm.ffmpeg", return_value="ffmpeg"), \
                 patch.object(subprocess, "check_output", return_value=pcm) as run:
             decode(Path("伴奏.wav"))
             audio_features(Path("原曲.wav"))

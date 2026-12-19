@@ -2,5 +2,9 @@
 local
 __pycache__
 .last.json
+/build/
+/node_modules/
+/src/audio/_harmonica_native*.pyd
+/src/audio/_harmonica_native*.so
 /vendor/ffmpeg/*.zip
 /vendor/ffmpeg/.build-*/

@@ -96,7 +96,7 @@ class ProjectHelpersTest(unittest.TestCase):
                     "duration": 2., "calibrated_phrases": [1]}
             doc.write_text(json.dumps(data), encoding="utf-8")
             midi.write_bytes(b"previous MIDI")
-            with patch("core.workflow.write_json", side_effect=OSError("write failed")):
+            with patch("core.store.write_json", side_effect=OSError("write failed")):
                 self.assertFalse(project.set_calibrated(out, True))
             self.assertFalse(project.read_calibrated(out))
             self.assertEqual(midi.read_bytes(), b"previous MIDI")

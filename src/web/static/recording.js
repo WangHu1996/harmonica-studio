@@ -264,11 +264,10 @@ function dbText(peak) {
 function nativeTimeline(lead, delay) {
   const frames = [], octaveState = {index:0,votes:[0,0,0]};
   const base = micOffset(chart.notes);
-  let offset = base, anchor = performance.now(), position = -lead, shown = position, animation;
+  const clock = new Timeline.PlaybackClock(-lead,performance.now());
+  let offset = base, animation;
   function render() {
-    const elapsed = (performance.now()-anchor)/1000;
-    // 请求中断时限制外推，避免时间轴在设备停止后继续向前跑。
-    shown = Math.max(shown,position+Math.min(.3,elapsed));
+    const shown = clock.read(performance.now());
     const {paint,width,height} = surface(canvas);
     drawRecording(paint,width,height,chart.notes,shown,frames,score.beat,offset);
     animation = requestAnimationFrame(render);
@@ -276,10 +275,7 @@ function nativeTimeline(lead, delay) {
   animation = requestAnimationFrame(render);
   return {
     sync(t, pitch, received) {
-      const predicted = position+(received-anchor)/1000;
-      const drift = t-predicted;
-      position = Math.abs(drift)>.1 ? t : predicted+drift*.2;
-      anchor = received;
+      clock.sync(t,received);
       const time = t-delay/1000;
       const last = frames.at(-1);
       if (last && time<=last.time) return;
@@ -381,7 +377,11 @@ function updateMixValues() {
     mix[name] = value;
     el('value-'+name).textContent = value===-60 ? '静音' : value+' '+unit;
   }
-  if (mixPlayer) {
+  if (mixPlayer?.native) {
+    const gain = value => value<=-60 ? 0 : 10**(value/20);
+    const voice = gain(mix.voice);
+    mixPlayer.native.gains({voice,backing:gain(mix.backing),wet:voice*mix.wet/100});
+  } else if (mixPlayer) {
     const at = studioAudio.currentTime;
     for (const name of ['voice','backing']) {
       const gain = mix[name]<=-60 ? 0 : 10**(mix[name]/20);
@@ -401,8 +401,11 @@ function stopMix() {
   if (!mixPlayer) return;
   cancelAnimationFrame(mixFrame);
   roomRequest++;
-  for (const node of mixPlayer.sources) node.stop();
-  mixPlayer.master.disconnect();
+  if (mixPlayer.native) mixPlayer.native.stop();
+  else {
+    for (const node of mixPlayer.sources) node.stop();
+    mixPlayer.master.disconnect();
+  }
   mixPlayer = null;
   el('mixPlay').textContent = '试听混音';
   controls();
@@ -411,6 +414,10 @@ function stopMix() {
 function playMixAt(time) {
   const player = mixPlayer;
   if (!player) return;
+  if (player.native) {
+    player.native.seek(time);
+    return;
+  }
   cancelAnimationFrame(mixFrame);
   for (const node of player.sources) node.stop();
   if (player.sources.length) {
@@ -460,6 +467,27 @@ async function previewMix(time) {
   await ensureStudioAudio();
   await saveMix();
   mixMessage('正在拼接已确认乐句并加载原始伴奏…');
+  const native = await NativeAudio.play({scene:'mix',revision:score.revision,generation:album.generation,
+    mix:album.mix,seek:time>=score.duration ? 0 : time},score.duration);
+  if (native) {
+    mixPlayer = {native};
+    el('mixPlay').textContent = '暂停试听';
+    mixMessage('C++ 混音试听 · 音量和混响量实时生效，修改混响时间或预延迟后重新计算。');
+    function tick() {
+      if (mixPlayer?.native !== native) return;
+      const position = native.read();
+      if (native.finished) {
+        stopMix();
+        el('mixSeek').value = 0;
+      } else {
+        el('mixSeek').value = position;
+        mixFrame = requestAnimationFrame(tick);
+      }
+      updateMixClock();
+    }
+    tick();
+    return;
+  }
   const [voice,backing,room] = await Promise.all([
     recordRequest('preview'),score.has_backing ? studioBacking() : null,
     recordRequest('impulse',{mix:album.mix})
@@ -482,6 +510,12 @@ async function previewMix(time) {
 
 async function refreshRoom() {
   if (!mixPlayer) return;
+  if (mixPlayer.native) {
+    const now = mixPlayer.native.read();
+    stopMix();
+    await studioAction(()=>previewMix(now),mixMessage);
+    return;
+  }
   const id = ++roomRequest;
   try {
     const buffer = await recordRequest('impulse',{mix:updateMixValues()});
@@ -499,11 +533,15 @@ async function exportAudio(action) {
 }
 
 function bindRecorder() {
-  el('recInput').onchange = updateChannels;
-  for (const id of ['recOutput','recRate','recBlock','recChannel']) el(id).onchange = restoreDelay;
-  el('recDelay').onchange = () => {
+  // 原生试听和正式录音共享设备配置。仅用户主动更改后保存，不在枚举时改写默认设备。
+  const persist = () => {
     if (hardware.length) saveDevice().catch(error => recMessage(error.message));
   };
+  el('recInput').onchange = () => { updateChannels(); persist(); };
+  for (const id of ['recOutput','recRate','recBlock','recChannel']) {
+    el(id).onchange = () => { restoreDelay(); persist(); };
+  }
+  el('recDelay').onchange = persist;
   el('recRefresh').onclick = () => studioAction(findDevices);
   el('takeRefresh').onclick = () => studioAction(refreshAlbum);
   el('nativeBegin').onclick = () => studioAction(()=>captureNative(false));

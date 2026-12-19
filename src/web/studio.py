@@ -12,7 +12,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from core import commands, project, workflow
+from core import commands, media, project, store, workflow
 from exports.subtitles import DEFAULT_SCORE_FONT, available_score_fonts
 
 from .local_web import STATIC_DIR, LocalHandler
@@ -24,10 +24,10 @@ PICKERS = {
     "folder": ("选择歌曲目录", ()),
     "out": ("选择输出目录", ()),
     "score": ("选择简谱 TXT", (".txt",)),
-    "original": ("选择原曲", workflow.AUDIO),
-    "backing": ("选择伴奏", workflow.AUDIO),
-    "record": ("选择演奏录音", workflow.AUDIO),
-    "background": ("选择背景图或视频", workflow.IMAGES | workflow.VIDEOS),
+    "original": ("选择原曲", media.AUDIO),
+    "backing": ("选择伴奏", media.AUDIO),
+    "record": ("选择演奏录音", media.AUDIO),
+    "background": ("选择背景图或视频", media.IMAGES | media.VIDEOS),
 }
 EXPORTS = {"sheet", "sheet_png", "video", "record", "alpha"}
 JOBS = EXPORTS | {"midi", "csv", "preview", "export"}
@@ -60,10 +60,10 @@ def detect_project(folder):
         root = project.source_dir(doc)
     options.update(folder=str(root), out=str(out), title=root.name)
     files = sorted(p for p in root.iterdir() if p.is_file())
-    takes = workflow.recording_files(files)
+    takes = media.recording_files(files)
     if takes:
         options["record"] = str(takes[0])
-    texts = workflow.score_candidates(root, files)
+    texts = media.score_candidates(root, files)
     if len(texts) == 1:
         options["score"] = str(texts[0])
     saved = {}
@@ -72,7 +72,7 @@ def detect_project(folder):
             saved = project.read_project(doc)
         except (OSError, ValueError):
             pass
-    options.update({key: str(path) for key, path in workflow.project_media(doc, saved, root).items()})
+    options.update({key: str(path) for key, path in media.project_media(doc, saved, root).items()})
     if isinstance(saved.get("title"), str) and saved["title"]:
         options["title"] = saved["title"]
     return options
@@ -129,7 +129,7 @@ def pick_path(kind, value, song_folder):
 
 def artifact_paths(out):
     return sorted(p for p in out.iterdir() if (
-        p.is_file() and (p.name in ("notes.json", "notes.csv", "melody.mid", "score.ass", workflow.STYLE_PREVIEW)
+        p.is_file() and (p.name in ("notes.json", "notes.csv", "melody.mid", "score.ass", media.STYLE_PREVIEW)
                          or p.suffix.lower() in (".mp4", ".mov", ".webm", ".pdf")
                          or p.match("*简谱_*.png"))
         or (p.is_dir() and p.name.endswith("PNG序列")))) if out.is_dir() else []
@@ -217,6 +217,8 @@ class Studio:
         self.idle()
         if self.editor:
             self.editor.close_recording()
+        if self.transcription:
+            self.transcription.player.close()
         self.closing = True
 
     def select(self, folder):
@@ -241,6 +243,8 @@ class Studio:
             self.editor = None
             self.job = None
         if updated != self.fields:
+            if self.transcription:
+                self.transcription.player.close()
             self.transcription = None
         self.fields = updated
 
@@ -260,13 +264,13 @@ class Studio:
         calibrated = ready and project.read_calibrated(out)
         url = f"/session/{self.session}/"
         files = self.files()
-        preview = files.get(f"out/{workflow.STYLE_PREVIEW}")
+        preview = files.get(f"out/{media.STYLE_PREVIEW}")
         preview_url = f"/studio/preview?project={self.session}&v={preview.stat().st_mtime_ns}" if preview else None
         folder = Path(self.fields["folder"]).expanduser() if self.fields["folder"] else None
         record = self.asset("record")
         return dict(key=self.token, project_id=self.session, fields=self.fields.copy(), settings=self.settings.copy(),
                     score_fonts=available_score_fonts(), ready=ready,
-                    score_warning=workflow.score_title_warning(folder, self.asset("score"), self.asset("original"))
+                    score_warning=media.score_title_warning(folder, self.asset("score"), self.asset("original"))
                     if folder else "",
                     midi=midi, calibrated=calibrated, review=url if midi and ready else None,
                     practice=url+"practice" if midi and calibrated else None,
@@ -298,7 +302,7 @@ class Studio:
         if kind == "midi":
             if not self.fields["folder"] or not Path(self.fields["folder"]).expanduser().is_dir():
                 raise ValueError("请先打开歌曲目录。")
-            workflow.check_midi_generation(out, midi_mode)
+            store.check_midi_generation(out, midi_mode)
         if kind == "export" and (not isinstance(selected, list) or not selected or set(selected) - EXPORTS):
             raise ValueError("请至少选择一种导出产物。")
         self.logs.clear()
@@ -320,7 +324,7 @@ class Studio:
                 with self.lock:
                     self.logs.append(str(target))
             else:
-                with workflow.project_lock(out):
+                with store.project_lock(out):
                     self.export(out, fields, settings, selected if kind == "export" else [kind])
         except Exception as exc:
             with self.lock:
@@ -329,6 +333,8 @@ class Studio:
         else:
             with self.lock:
                 if kind == "midi":
+                    if self.editor:
+                        self.editor.close_recording()
                     self.editor = None
                 self.job.update(running=False, progress=100, message="已完成")
 
@@ -340,7 +346,7 @@ class Studio:
         argv = commands.auto_argv([sys.executable, "-u", str(entry)],
                                   root, out, score=fields["score"], original=fields["original"],
                                   backing=fields["backing"], title=fields["title"], background=background,
-                                  background_video=Path(background).suffix.lower() in workflow.VIDEOS,
+                                  background_video=Path(background).suffix.lower() in media.VIDEOS,
                                   no_video=True, **{k: v for k, v in settings.items()
                                                      if k not in ("channel", "score_font")})
         argv.extend(["--midi-write", midi_mode])
@@ -376,7 +382,7 @@ class Studio:
         background = root / Path(fields["background"]).expanduser() if fields["background"] else None
         if background and not background.is_file() and any(task in ("preview", "video", "record") for task in tasks):
             raise ValueError(f"找不到背景文件：{background}")
-        motion = background is not None and background.suffix.lower() in workflow.VIDEOS
+        motion = background is not None and background.suffix.lower() in media.VIDEOS
         picture, background_video = (None, background) if motion else (background, None)
         size, fps, fit = (settings[key] for key in ("size", "fps", "fit"))
         stages = {"sheet": "导出简谱 PDF", "sheet_png": "导出简谱图片", "video": "生成伴奏视频",
@@ -386,7 +392,7 @@ class Studio:
             raise ValueError("请先选择录音文件。")
         backing = None
         if "video" in tasks:
-            backing = workflow.project_media(doc, data, root).get("backing")
+            backing = media.project_media(doc, data, root).get("backing")
             if backing is None:
                 raise ValueError("在歌曲目录中找不到用于导出视频的伴奏。")
         with tempfile.TemporaryDirectory(prefix="harmonica-render-") as temporary:
@@ -400,7 +406,7 @@ class Studio:
                 body += badge_event(render_data, duration+intro)
                 ass.write_text(body, encoding="utf-8-sig")
                 if any(task in ("video", "record", "alpha") for task in tasks):
-                    with workflow.atomic_output(out / "score.ass", "w", encoding="utf-8-sig") as stream:
+                    with store.atomic_output(out / "score.ass", "w", encoding="utf-8-sig") as stream:
                         stream.write(body)
             for index, task in enumerate(tasks):
                 label = stages[task]
@@ -409,7 +415,7 @@ class Studio:
                     outputs = render_file(doc, out, title, pdf=task == "sheet", png=task == "sheet_png",
                                           score_font=settings["score_font"])
                 elif task == "preview":
-                    target = out / workflow.STYLE_PREVIEW
+                    target = out / media.STYLE_PREVIEW
                     preview(ass, target, data["notes"][0]["start"]+intro+.5,
                             picture, background_video, size, fit)
                     outputs = [target]
@@ -438,6 +444,8 @@ def serve(initial="", no_browser=False, *, desktop=False):
         ("/studio.css", "studio.css", "text/css; charset=utf-8"),
         ("/transcribe", "transcribe.html", "text/html; charset=utf-8"),
         ("/transcribe.js", "transcribe.js", "text/javascript; charset=utf-8"),
+        ("/playback.js", "playback.js", "text/javascript; charset=utf-8"),
+        ("/timeline.js", "timeline.js", "text/javascript; charset=utf-8"),
         ("/web-ui.css", "web-ui.css", "text/css; charset=utf-8"),
     )}
     static["/export"] = static["/"]
@@ -470,7 +478,7 @@ def serve(initial="", no_browser=False, *, desktop=False):
                         if query.get("project") != [studio.session]:
                             return self.send_error(404)
                         out = studio.out()
-                        target = out / workflow.STYLE_PREVIEW if out else None
+                        target = out / media.STYLE_PREVIEW if out else None
                     if target is None or not target.is_file():
                         return self.send_error(404)
                     return self.reply(200, "image/png", target.read_bytes())
@@ -487,7 +495,7 @@ def serve(initial="", no_browser=False, *, desktop=False):
                 if self.headers.get("X-Studio-Key") != studio.token:
                     return self.send_error(403)
                 size = int(self.headers.get("Content-Length", "0"))
-                limit = 1048576 if self.path == "/studio/transcribe" else 65536
+                limit = 2000000 if self.path == "/studio/transcribe" else 65536
                 if not 0 < size <= limit:
                     raise ValueError("请求大小无效。")
                 data = json.loads(self.rfile.read(size))

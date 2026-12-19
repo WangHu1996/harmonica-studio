@@ -211,8 +211,7 @@ function bindTimelines() {
   let down = null;
   function comparisonTime(event) {
     const rect = comparison.getBoundingClientRect();
-    const ratio = (event.clientX-rect.left-comparisonLeft)/Math.max(1,rect.width-comparisonLeft-comparisonRight);
-    return ratio*recording.end;
+    return Timeline.xToTime(event.clientX-rect.left,comparisonView(recording,rect.width));
   }
   comparison.onpointerdown = event => {
     if (event.button !== 0 || !micMode() || !attempt() || seek.disabled || comparisonTime(event) < 0) return;

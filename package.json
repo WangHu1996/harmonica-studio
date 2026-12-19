@@ -1,0 +1,12 @@
+{
+  "name": "harmonica-workbench",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p frontend",
+    "test": "npm run build && node --test frontend/timeline.test.cjs",
+    "bench": "node frontend/benchmark.cjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

@@ -4,7 +4,7 @@ const canvas = $('wave'), ctx = canvas.getContext('2d');
 const audio = new AudioContext();
 let state, source, buffer, token, revision, duration, phrases = [], current = -1, selected = -1;
 let start = 0, end = 0, cursor = 0, left = 0, right = 0, drag = null, busy = false;
-let waveform, playback, animation, dirty = false;
+let waveform, playback, animation, dirty = false, playSerial = 0;
 const historyStack = [];
 const phrase = () => phrases[current];
 const note = () => phrase()?.notes[selected];
@@ -19,7 +19,7 @@ function message(text, error=false) {
   $('info').className = error ? 'error' : 'muted';
 }
 async function api(action, params={}) {
-  const response = await fetch('/studio/transcribe',{method:'POST',headers:{'X-Studio-Key':state.key},
+  const response = await fetch('/studio/transcribe',{method:'POST',keepalive:params.control?.action==='stop',headers:{'X-Studio-Key':state.key},
     body:JSON.stringify({action,project_id:state.project_id,token,revision,...params})});
   if (!response.ok) throw Error((await response.json()).error || '扒谱请求失败');
   return action==='audio' ? audio.decodeAudioData(await response.arrayBuffer()) : response.json();
@@ -85,6 +85,7 @@ async function change(fn, undo=false, continuous=false) {
 window.addEventListener('beforeunload',e=>{ if (dirty) {e.preventDefault();e.returnValue='';} });
 
 // 波形仅在缩放或窗口变化时重算。播放时只叠加选区、分句和播放头。
+function waveView(width) { return {start:left,end:right,gutter:0,width}; }
 function buildWave() {
   if (!buffer) return;
   const ratio = window.devicePixelRatio || 1;
@@ -92,15 +93,12 @@ function buildWave() {
   canvas.height = Math.round(canvas.clientHeight*ratio);
   waveform = document.createElement('canvas');
   const w = waveform.width = canvas.width, h = waveform.height = canvas.height;
-  const g = waveform.getContext('2d'), samples = buffer.getChannelData(0);
+  const g = waveform.getContext('2d');
   g.fillStyle = '#173745'; g.fillRect(0,0,w,h);
   g.fillStyle = '#9ac5cd';
-  const scale = (right-left)*buffer.sampleRate/w;
-  let a = Math.floor(left*buffer.sampleRate);
+  const {low,high} = Timeline.peaks(buffer,waveView(w));
   for (let x=0;x<w;x++) {
-    const b = Math.min(samples.length,Math.floor(left*buffer.sampleRate+(x+1)*scale));
-    let peak = 0;
-    for (;a<b;a++) peak = Math.max(peak,Math.abs(samples[a]));
+    const peak = Math.max(-low[x],high[x]);
     const size = Math.min(.32,peak*.47)*h;
     g.fillRect(x,h*.5-size,1,2*size+1);
   }
@@ -110,7 +108,7 @@ function buildWave() {
 }
 function draw() {
   if (!waveform) return;
-  const w=canvas.width,h=canvas.height, x=t=>(t-left)*w/(right-left);
+  const w=canvas.width,h=canvas.height, view=waveView(w), x=t=>Timeline.timeToX(t,view);
   ctx.drawImage(waveform,0,0);
   ctx.font = 12*(devicePixelRatio||1)+'px sans-serif';
   phrases.forEach((p,i)=>{
@@ -177,6 +175,8 @@ function tone(pitch,at,length) {
   return osc;
 }
 function stop() {
+  playSerial++;
+  NativeAudio.stop();
   cancelAnimationFrame(animation);
   if (playback) {
     for (const node of playback.nodes) node.stop();
@@ -185,31 +185,38 @@ function stop() {
   $('play').textContent = '播放原曲';
   for (const b of $('notes').children) b.classList.remove('playing');
 }
-function audition(n) {
+async function audition(n) {
   stop(); audio.resume(); cursor = n.start; draw();
-  tone(n.pitch,audio.currentTime,.36);
+  const request = playSerial;
+  const native = await NativeAudio.play({scene:'transcribe',start:0,end:.36,
+    notes:[{start:0,end:.36,pitch:n.pitch}]},.36);
+  if (!native && request===playSerial) tone(n.pitch,audio.currentTime,.36);
 }
-function play(mode) {
+async function play(mode) {
   stop(); audio.resume();
   const p = phrase(), melody = mode==='solo' || mode==='both';
   const a = melody ? p.start : mode==='listen' ? start : cursor>=duration ? 0 : cursor;
   const b = melody ? p.end : mode==='listen' ? end : duration;
   if (b<=a) return message('请先选择一个有效的时间段。',true);
+  const request = playSerial;
+  const native = await NativeAudio.play({scene:'transcribe',start:a,end:b,
+    layer:mode==='solo'?'off':'original',notes:melody?p.notes:[]},b-a);
+  if (playSerial!==request) return;
   const at = audio.currentTime+.03, nodes = [];
-  if (mode!=='solo') {
+  if (!native && mode!=='solo') {
     source = audio.createBufferSource();
     source.buffer = buffer;
     source.connect(audio.destination);
     source.start(at,a,b-a); nodes.push(source);
   }
-  if (melody) for (const n of p.notes) nodes.push(tone(n.pitch,at+n.start-a,n.end-n.start));
-  playback = {nodes};
+  if (!native && melody) for (const n of p.notes) nodes.push(tone(n.pitch,at+n.start-a,n.end-n.start));
+  playback = {nodes,native};
   $('play').textContent='暂停';
   function tick() {
-    cursor = Math.min(b,a+Math.max(0,audio.currentTime-at));
+    cursor = Math.min(b,a+(native ? native.read() : Math.max(0,audio.currentTime-at)));
     draw();
     if (p && p===phrase()) p.notes.forEach((n,i)=>$('notes').children[i]?.classList.toggle('playing',cursor>=n.start && cursor<n.end));
-    if (cursor>=b) {
+    if (native ? native.finished : cursor>=b) {
       stop();
       if (mode!=='play' && $('loop').checked) play(mode);
     } else animation=requestAnimationFrame(tick);
@@ -222,7 +229,7 @@ $('zoom').onclick=zoom;
 $('full').onclick=()=>{left=0;right=duration;buildWave();};
 for (const id of ['a','b']) $(id).onchange=()=>{range($('a').valueAsNumber||0,$('b').valueAsNumber||0);draw();};
 function pointer(e) {
-  return clamp(left+e.offsetX/canvas.clientWidth*(right-left));
+  return clamp(Timeline.xToTime(e.offsetX,waveView(canvas.clientWidth)));
 }
 canvas.onpointerdown=e=>{
   if (busy) return;
@@ -318,6 +325,7 @@ run(async()=>{
   if (state.calibrated) $('guard').textContent='已有整曲校准记录。可以试扒和保存草稿，生成新工程请切换输出目录。';
   const info=await api('open');
   token=info.token; duration=right=info.duration;
+  NativeAudio.setup(info.native_audio,token,control=>api('engine',{control}));
   revision=info.draft.revision;phrases=info.draft.phrases;
   $('cancel').checked=info.cancel;$('cancel').disabled=!info.cancel;
   $('alignment').textContent=info.single?'仅使用原曲，复杂伴奏可能干扰识别。':info.cancel?

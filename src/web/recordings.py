@@ -1,6 +1,4 @@
 """录音工程独立于 MIDI 校准表。所有修改在工程锁内执行，音频文件只接受内部生成的名称。"""
-import hashlib
-import io
 import json
 import secrets
 import threading
@@ -9,12 +7,12 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
 
 from audio import native_capture
-from audio.recording import RATE, PAD, assemble, impulse, mixdown, mono_pcm, settings, stereo, wav
-from core.project import calibration_state, read_project
-from core.workflow import project_lock, write_binary, write_json
+from audio.pcm import MIX_RATE as RATE, read_take, stereo, wav
+from audio.recording import assemble, impulse, mixdown, settings
+from core.project import calibration_state
+from core.store import snapshot, project_lock, write_binary, write_json
 
 DEVICE_FILE = Path(__file__).resolve().parents[2] / "local" / "audio-devices.json"
 
@@ -99,9 +97,7 @@ class RecordingProject:
                     peak=float(np.abs(samples).max()), length=len(samples)/rate)
         path = self.take_path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = io.BytesIO()
-        sf.write(payload, samples, rate, format="WAV", subtype="FLOAT")
-        write_binary(path, payload.getvalue())
+        write_binary(path, wav(samples, rate=rate))
         state["takes"].append(item)
         try:
             self.save(state)
@@ -111,11 +107,9 @@ class RecordingProject:
         return dict(state=state, added=key)
 
     def read_audio(self, item):
-        samples, rate = sf.read(self.take_path(item["id"]), dtype="float32")
-        if samples.ndim != 1 or rate != item["rate"]:
-            raise ValueError("录音格式与工程记录不符")
+        samples = read_take(self.take_path(item["id"]), item["rate"])
         origin = item["spans"][0]["start"]-item["lead"]-item["delay"]/1000
-        return mono_pcm(samples, rate), round(origin*RATE)
+        return samples, round(origin*RATE)
 
     def playback(self, item, spans):
         if not all(p in item["spans"] for p in spans):
@@ -141,25 +135,16 @@ class RecordingProject:
 
     def native_start(self, req, spans, beat):
         config = audio_config(req)
-        rate = config["rate"]
         measuring = req["action"] == "calibrate"
-        if measuring:
-            guide, zero = native_capture.calibration_track(rate), 0
-        else:
-            backing = self.backing if req.get("backing") else None
-            guide, zero = native_capture.guide_track(backing, spans[0]["start"], spans[-1]["end"],
-                                                    beat, rate, bounded(req.get("volume", .65), 0, 1.5))
         delay = bounded(req.get("delay", 0), -500, 500)
-        import sounddevice as sd
-        try:
-            capture = native_capture.NativeCapture(config, guide, zero)
-        except sd.PortAudioError as exc:
-            raise ValueError(f"无法启动声卡，请检查设备、通道和采样率。{exc}") from exc
+        capture = native_capture.open_session(
+            config, measuring=measuring, backing=self.backing if req.get("backing") else None,
+            start=spans[0]["start"], end=spans[-1]["end"], beat=beat, volume=bounded(req.get("volume", .65), 0, 1.5))
         session = secrets.token_hex(12)
         self.active = dict(session=session, capture=capture, measuring=measuring, delay=delay, spans=spans)
         # 浏览器异常退出也要释放设备，不依赖页面的最后一个请求。
         threading.Thread(target=self.watch, args=(session,), daemon=True).start()
-        return dict(session=session, lead=zero/rate)
+        return dict(session=session, lead=capture.lead)
 
     def watch(self, session):
         while True:
@@ -167,7 +152,7 @@ class RecordingProject:
             with self.lock:
                 if not self.active or self.active["session"] != session:
                     return
-                if time.monotonic()-self.active["capture"].heartbeat > 10:
+                if self.active["capture"].expired():
                     self.cancel()
                     return
 
@@ -182,19 +167,16 @@ class RecordingProject:
         if not job or job["session"] != req["session"]:
             raise ValueError("录音已停止，请重新开始。")
         cap = job["capture"]
-        cap.heartbeat = time.monotonic()
-        if req["action"] == "poll" and cap.stream.active:
-            pos = cap.position
-            level = float(np.max(np.abs(cap.audio[max(0, pos-cap.rate//10):pos]), initial=0))
-            return dict(running=True, position=(pos-cap.zero)/cap.rate, peak=cap.peak, level=level,
-                        overruns=cap.overruns, samples=cap.audio[max(0, pos-2048):pos].tolist())
+        if req["action"] == "poll":
+            status = cap.poll()
+            if status is not None:
+                return dict(running=True, **status)
         self.cancel()
         if req["action"] == "cancel":
             return dict(cancelled=True)
-        if cap.error:
-            raise ValueError(cap.error)
         if job["measuring"]:
-            return dict(delay=native_capture.estimate_delay(cap.guide, cap.audio[:cap.position], cap.rate))
+            return dict(delay=cap.measured_delay())
+        captured = cap.result()
         with ExitStack() as stack:
             # 停录后无法重新采集。短暂占锁时等待，长时间占锁则另存原始音频供恢复。
             for retry in range(31):
@@ -205,19 +187,15 @@ class RecordingProject:
                     if retry == 30:
                         self.root.mkdir(exist_ok=True)
                         recovery = self.root / f"待恢复-{job['session']}.wav"
-                        sf.write(recovery, cap.audio[:cap.position], cap.rate, subtype="FLOAT")
+                        write_binary(recovery, wav(captured.samples, rate=captured.rate))
                         raise ValueError(f"工程仍被占用，含倒数段的原始录音已另存到 {recovery}")
                     time.sleep(.1)
             # 录制期间若其他窗口改了 MIDI，仍按开始录制时的乐句保存原始音频。
             # 采用和拼接时会再核对乐句时间，避免覆盖新校准。
             delay = job["delay"]
-            begin = max(0, cap.zero-round((PAD+.5)*cap.rate))
-            return self.add_take(self.read(), job["spans"], cap.audio[begin:cap.position],
-                                 cap.rate, (cap.zero-begin)/cap.rate, delay, "声卡", cap.overruns)
-
-    def check_revision(self, revision):
-        if hashlib.sha256(self.doc.read_bytes()).hexdigest() != revision:
-            raise ValueError("校准工程已变化，请刷新练习页。")
+            samples, lead = captured.take()
+            return self.add_take(self.read(), job["spans"], samples, captured.rate, lead, delay,
+                                 "声卡", captured.overruns)
 
     def request(self, req, payload=None):
         with self.lock:
@@ -227,16 +205,13 @@ class RecordingProject:
             if self.active:
                 raise ValueError("录音设备正在使用，请先停止。")
             if action == "devices":
-                import sounddevice as sd
-                try:
-                    return dict(devices=native_capture.devices(), profile=device_preferences())
-                except sd.PortAudioError as exc:
-                    raise ValueError(f"无法枚举声卡。{exc}") from exc
+                return dict(devices=native_capture.devices(), profile=device_preferences())
             if action == "profile":
                 return device_preferences(req["config"], req["delay"])
             with project_lock(self.doc.parent):
-                self.check_revision(req["revision"])
-                data = read_project(self.doc)
+                data, revision = snapshot(self.doc)
+                if revision != req["revision"]:
+                    raise ValueError("校准工程已变化，请刷新练习页。")
                 if not calibration_state(data)[2]:
                     raise ValueError("请先确认整曲校准。")
                 spans = phrase_spans(self.score_fn(data))
@@ -298,8 +273,10 @@ class RecordingProject:
                         raise ValueError("两句没有重叠录音，已各自淡出和淡入。")
                 elif action == "settings":
                     state["mix"] = settings(req["mix"])
-                elif action in ("preview", "dry", "mix"):
+                elif action in ("preview", "dry", "mix", "mix_input"):
                     dry, cuts = self.dry(state, spans, data["duration"])
+                    if action == "mix_input":
+                        return dry
                     if action == "preview":
                         return wav(dry)
                     scale = 1.

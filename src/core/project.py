@@ -129,7 +129,7 @@ def read_calibrated(out):
 
 def set_calibrated(out, value):
     """只在全曲乐句都已确认时允许标记整体校准。"""
-    from .workflow import project_lock, save_midi_project, write_project
+    from .store import project_lock, save_midi_project, write_project
 
     path = notes_path(out)
     if not path.is_file():

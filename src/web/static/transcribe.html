@@ -25,6 +25,7 @@
 <section>
 <div class="section-heading"><h2>1　听原曲，划分乐句</h2><span id="clock"></span></div>
 <div class="actions">
+    <label title="选择下次试听的输出方式，正式录音使用所选声卡">试听输出 <select id="audioBackend" disabled><option value="native">C++ 声卡</option><option value="web" selected>浏览器</option></select></label>
 <button id="play" class="strong">播放原曲</button><button id="listen">试听选段</button>
 <label><input type="checkbox" id="loop"> 循环选段</label>
 <button id="zoom">放大选段</button><button id="full">全曲</button>
@@ -65,5 +66,7 @@
 <p class="muted" id="guard">草稿独立保存，生成后仍需在旋律编辑页确认乐句。</p>
 </section>
 </fieldset>
+<script src="/timeline.js"></script>
+<script src="/playback.js"></script>
 <script src="/transcribe.js"></script>
 </body></html>

@@ -1,15 +1,11 @@
 """正式录音与混音使用原始音频的时间轴。内部一律为 48 kHz 浮点采样。"""
-import io
-import math
-import subprocess
 
 import numpy as np
-import soundfile as sf
 from scipy import signal
 
-from core.ffmpeg import NO_WINDOW, ffmpeg
+from .engine import AudioEngine, Track
+from .pcm import MIX_RATE as RATE, mono_pcm, stereo, wav
 
-RATE = 48000
 PAD = .75
 MIX_DEFAULTS = dict(voice=0., backing=-6., wet=15., decay=1.6, predelay=25., fade=30.)
 LIMITS = dict(voice=(-60, 12), backing=(-60, 12), wet=(0, 100),
@@ -26,31 +22,6 @@ def settings(values):
     return result
 
 
-def stereo(path, *, start_frame=0, frames=None):
-    """直接读取原始立体声伴奏，避开校时页的低采样率试听文件。"""
-    seek = ["-ss", str(start_frame/RATE)] if start_frame else []
-    duration = ["-t", str(frames/RATE)] if frames is not None else []
-    payload = subprocess.check_output([ffmpeg(), "-v", "error", *seek, "-i", str(path), *duration, "-vn", "-ac", "2",
-                                       "-ar", str(RATE), "-f", "f32le", "-"], **NO_WINDOW)
-    return np.frombuffer(payload, dtype="<f4").reshape(-1, 2)
-
-
-def wav(samples, subtype="FLOAT"):
-    stream = io.BytesIO()
-    sf.write(stream, samples, RATE, format="WAV", subtype=subtype)
-    return stream.getvalue()
-
-
-def mono_pcm(payload, rate):
-    samples = np.frombuffer(payload, dtype="<f4")
-    if not len(samples) or not np.isfinite(samples).all() or not 8000 <= rate <= 192000:
-        raise ValueError("录音采样数据无效")
-    if rate == RATE:
-        return samples
-    divisor = math.gcd(rate, RATE)
-    return signal.resample_poly(samples, RATE//divisor, rate//divisor)
-
-
 def impulse(config):
     """固定随机种子的立体声衰减脉冲，试听与文件渲染共用相同的房间响应。"""
     decay = config["decay"]
@@ -63,20 +34,40 @@ def impulse(config):
     return np.pad(tail.astype("float32"), ((round(config["predelay"]*.001*RATE), 0), (0, 0)))
 
 
-def mixdown(dry, backing, config):
+def mix_gains(config):
     def gain(db):
-        return 0 if db <= -60 else 10**(db/20)
+        return 0. if db <= -60 else 10**(db/20)
+    voice = gain(config["voice"])
+    return dict(voice=voice, backing=gain(config["backing"]), wet=voice*config["wet"]/100)
 
-    voice = dry * gain(config["voice"])
-    wet = config["wet"] / 100
-    result = np.zeros((len(dry), 2), dtype=np.float32)
-    if wet:
+
+def mix_tracks(dry, backing, config, *, live=False):
+    """预先算好单位增益的立体声混响返回。定位到任意帧仍带有该处应有的尾音。"""
+    gains = mix_gains(config)
+    tracks = dict(voice=Track(dry, gains["voice"]), backing=Track(backing, gains["backing"]))
+    if live or gains["wet"]:
         response = impulse(config)
+        wet = np.empty((len(dry), 2), dtype=np.float32)
         for channel in range(2):
-            result[:, channel] = signal.oaconvolve(voice, response[:, channel])[:len(dry)] * wet
-    result += voice[:, None]
-    length = min(len(backing), len(dry))
-    result[:length] += backing[:length] * gain(config["backing"])
+            wet[:, channel] = signal.oaconvolve(dry, response[:, channel])[:len(dry)]
+        tracks["wet"] = Track(wet, gains["wet"])
+    return tracks
+
+
+def mixdown(dry, backing, config):
+    tracks = mix_tracks(dry, backing, config)
+    if AudioEngine is not None:
+        mixer = AudioEngine(RATE, len(dry))
+        for track in tracks.values():
+            track.attach(mixer, RATE)
+        result = mixer.render()
+    else:
+        result = np.zeros((len(dry), 2), dtype=np.float32)
+        for track in tracks.values():
+            samples = track.samples[:len(dry)]
+            if samples.ndim == 1:
+                samples = samples[:, None]
+            result[:len(samples)] += samples*track.gain
     # 仅在可能削波时整体衰减，保留两轨相对音量和动态。
     peak = float(np.max(np.abs(result)))
     scale = min(1., .99/max(peak, 1e-8))

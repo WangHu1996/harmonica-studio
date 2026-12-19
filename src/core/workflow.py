@@ -1,22 +1,22 @@
 """One-folder workflow for printed harmonica scores."""
 import argparse
 import csv
-import hashlib
 import io
-import json
 import math
 import os
-from contextlib import contextmanager
 from pathlib import Path
-import shutil
-import tempfile
 import time
 
 from audio.pitch_only import align_recordings
 from exports.midi import project_midi_bytes
 from exports.subtitles import badge_event, make_ass, video
 
-from .project import calibration_state, compact_project, order_project, output_dir, read_project, source_dir
+from .media import (AUDIO, IMAGES, VIDEOS, STYLE_PREVIEW, project_media, recording_files,
+                    resolve_inputs as _assets, score_candidates, score_title_warning)
+from .project import calibration_state, compact_project, output_dir, read_project
+# 保留既有脚本使用的 workflow 接口，实际实现统一由 store 提供。
+from .store import (atomic_output, backup_midi_project, check_midi_generation, fingerprint as _fingerprint,
+                    project_lock, save_midi_project, write_binary, write_json, write_project)
 
 
 # 新建自动工程的排版预设，坐标基于 1920×1080。row_gap 是两行中心距。
@@ -28,14 +28,6 @@ STYLES = {
     "紧凑": dict(font_size=52, y=890, row_gap=92),
     "靠下": dict(font_size=62, y=880, row_gap=100),
 }
-AUDIO = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aif", ".aiff"}
-IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-VIDEOS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
-# 自己吹的录音只当音轨用，不参与“原曲/伴奏”的自动识别。
-BACKGROUND_TAGS = ("封面", "背景", "cover", "background", "壁纸", "wallpaper")
-SCORE_IMAGE_TAGS = ("谱", "tab", "score", "简谱", "吉他", "五线")
-STYLE_PREVIEW = "样式预览.png"
-TAKE_TAGS = ("录音", "口琴", "harmonica", "record", "take", "演奏")
 
 
 # 向主程序注册 auto 和 review；生成工程与人工校时可以分两次运行。
@@ -100,168 +92,6 @@ def register(commands):
     review.add_argument("--practice", action="store_true", help="open the keyboard practice page")
 
 
-# 候选文件数量有歧义或缺文件时，提示使用者用对应参数指定。
-def _one(files, role):
-    if len(files) != 1:
-        names = ", ".join(p.name for p in files) or "(none)"
-        raise ValueError(f"Specify --{role} explicitly. Candidates: {names}")
-    return files[0]
-
-
-def score_title_warning(folder, score, original):
-    """同一系列的曲名明确不同时提醒核对。通用文件名和用户自定义别名仍可使用。"""
-    if not score or not original:
-        return ""
-    name = folder.name.casefold()
-    audio_names = {name, f"{name} 原曲", f"{name} 原曲+伴奏", f"{name} original"}
-    if original.stem.casefold() not in audio_names:
-        return ""
-    series, _, title = folder.name.partition(" ")
-    score_series, _, score_title = score.stem.partition(" ")
-    score_title = score_title.strip()
-    if not title or not score_title or series.casefold() != score_series.casefold():
-        return ""
-    if score_title.casefold() in {"谱子", "简谱", "曲谱", "口琴谱", "score", "tab"}:
-        return ""
-    if title.casefold() in score_title.casefold() or score_title.casefold() in title.casefold():
-        return ""
-    return f"谱子文件名是《{score_title}》，原曲文件名是《{title}》。请核对是否为同一首曲子。"
-
-
-def score_candidates(folder, files):
-    """优先同名谱子。其余 TXT 只有一个时也支持自动选择。"""
-    texts = [path for path in files if path.suffix.lower() == ".txt"]
-    named = [path for path in texts if path.stem.casefold() == folder.name.casefold()]
-    return named or texts
-
-
-def recording_files(files):
-    return [p for p in files if p.suffix.lower() in AUDIO and any(t in p.stem.lower() for t in TAKE_TAGS)]
-
-
-def _audio_assets(files, original=None, backing=None):
-    audio = [p for p in files if p.suffix.lower() in AUDIO]
-    takes = recording_files(audio)
-    if takes and len(takes) < len(audio):
-        audio = [p for p in audio if p not in takes]
-    if original is None and backing is None and len(audio) == 1:
-        # 包括入库时命名为「原曲+伴奏」的单音轨。
-        return audio[0], audio[0]
-    explicit_original = original is not None
-    # 显式路径优先，其次用文件名标记识别伴奏，最后才在剩余音频中找原曲。
-    if backing is None:
-        candidates = [p for p in audio if p != original and
-                      any(tag in p.stem.lower() for tag in ("伴奏", "backing", "off vocal", "karaoke"))]
-        if candidates:
-            backing = _one(candidates, "backing")
-    if original is None:
-        candidates = [p for p in audio if p != backing]
-        named = [p for p in candidates if any(tag in p.stem.lower() for tag in ("原曲", "original"))]
-        original = _one(named or candidates, "original")
-    if backing is None and len(audio) > 1 and not explicit_original:
-        remaining = [p for p in audio if p != original]
-        if remaining:
-            raise ValueError("Multiple recordings: specify --original and --backing, or just --original to use it alone.")
-    return original, backing or original
-
-
-def _background_asset(files):
-    images = [p for p in files if p.suffix.lower() in IMAGES and p.name != STYLE_PREVIEW]
-    # 曲谱扫描件常和背景图放在一起；优先名字带「封面/背景」的图，并排除文件名含「谱」的谱面扫描。
-    named = [p for p in images if any(tag in p.stem.lower() for tag in BACKGROUND_TAGS)]
-    rest = [p for p in images if p not in named and not any(tag in p.stem.lower() for tag in SCORE_IMAGE_TAGS)]
-    return _one(named or rest, "background") if named or rest else None
-
-
-def _assets(args):
-    root = args.folder.resolve()
-    # 只扫描歌曲目录的顶层文件，避免把旧输出目录里的文本识别成输入谱。
-    files = sorted(p for p in root.iterdir() if p.is_file())
-
-    def explicit(path):
-        asset = (root / path).resolve()
-        if not asset.is_file():
-            raise ValueError(f"Missing input file: {asset}")
-        return asset
-
-    score = explicit(args.score) if args.score else _one(score_candidates(root, files), "score")
-    original, backing = _audio_assets(files, explicit(args.original) if args.original else None,
-                                     explicit(args.backing) if args.backing else None)
-    background = getattr(args, "background_video", None) or args.background
-    return score, original, backing, explicit(background) if background else _background_asset(files)
-
-
-def project_media(doc, data, folder=None):
-    """读取工程素材路径，并在歌曲搬迁后按本目录的文件补齐旧路径。"""
-    doc = doc.resolve()
-    root = folder.resolve() if folder is not None else source_dir(doc)
-    media = {}
-    for key in ("original", "backing", "background"):
-        value = data.get(key)
-        if not isinstance(value, str) or not value:
-            continue
-        saved = Path(value.replace("\\", "/"))
-        candidates = (doc.parent / saved, root / saved.name)
-        for candidate in candidates:
-            if candidate.is_file():
-                media[key] = candidate.resolve()
-                break
-    if not data.get("original") and "backing" in media:
-        media["original"] = media["backing"]
-    files = sorted(path for path in root.iterdir() if path.is_file()) if root.is_dir() else []
-    if "original" not in media or "backing" not in media:
-        takes = recording_files(files)
-        try:
-            original, backing = _audio_assets([p for p in files if p not in takes],
-                                             media.get("original"), media.get("backing"))
-            media.update(original=original, backing=backing)
-        except ValueError:
-            pass  # 未识别的音轨留空，工作台可继续显示已识别的素材。
-    if "background" not in media:
-        try:
-            background = _background_asset(files)
-            if background:
-                media["background"] = background
-        except ValueError:
-            pass
-    return media
-
-
-@contextmanager
-def atomic_output(path, mode, **options):
-    stream = tempfile.NamedTemporaryFile(mode, dir=path.parent, delete=False, **options)
-    temporary = Path(stream.name)
-    try:
-        with stream:
-            yield stream
-        # Windows 上目标文件正被校时页或杀毒软件读取时，改名会短暂报“拒绝访问”，重试几次再放弃。
-        for attempt in range(6):
-            try:
-                temporary.replace(path)
-                break
-            except PermissionError:
-                if attempt == 5:
-                    raise ValueError(f"无法写入 {path}，请先关闭正在读取它的校时页或其他程序。") from None
-                time.sleep(.2)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def write_json(path, value):
-    with atomic_output(path, "w", encoding="utf-8") as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
-        stream.write("\n")
-
-
-def write_project(path, data):
-    write_json(path, order_project(data))
-
-
-def write_binary(path, payload):
-    with atomic_output(path, "wb") as stream:
-        stream.write(payload)
-
-
 def notes_csv_bytes(data):
     confirmed, _, calibrated = calibration_state(data)
     stream = io.StringIO(newline="")
@@ -284,87 +114,6 @@ def export_notes_csv(doc):
         data = read_project(doc)
         write_binary(target, notes_csv_bytes(data))
     return target
-
-
-def save_midi_project(doc, data):
-    """调用方持有工程锁。工程写入失败时恢复旧 MIDI。"""
-    payload = project_midi_bytes(data)
-    target = doc.with_name("melody.mid")
-    try:
-        previous = target.read_bytes()
-    except FileNotFoundError:
-        previous = None
-    if previous == payload:
-        write_project(doc, data)
-        return
-    write_binary(target, payload)
-    try:
-        write_project(doc, data)
-    except (OSError, ValueError, TypeError):
-        if previous is None:
-            target.unlink(missing_ok=True)
-        else:
-            write_binary(target, previous)
-        raise
-
-
-def check_midi_generation(out, mode):
-    doc = out / "notes.json"
-    ready = doc.is_file()
-    if ready and calibration_state(read_project(doc))[2]:
-        raise ValueError("整曲 MIDI 已校准，不能重新生成。可使用新的输出目录。")
-    if mode != "replace" and (ready or (out / "melody.mid").is_file()):
-        raise ValueError("输出目录已有 MIDI 或时间表，请确认备份后再生成。")
-
-
-def backup_midi_project(out):
-    """在工程锁内备份上一次生成的文件。时间戳和随机后缀允许连续生成。"""
-    paths = [out / name for name in ("melody.mid", "notes.json", "score.ass")]
-    if not any(path.is_file() for path in paths[:2]):
-        return None
-    folder = out / "backups"
-    folder.mkdir(exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    with tempfile.TemporaryDirectory(prefix=".midi-", dir=folder) as temporary:
-        staged = Path(temporary)
-        for path in paths:
-            if path.is_file():
-                shutil.copy2(path, staged / path.name)
-        target = folder / f"midi-{stamp}-{staged.name.removeprefix('.midi-')}"
-        staged.rename(target)
-    return target
-
-
-# 分块计算文件内容的 SHA-256；只改文件名或移动目录不会改变内容指纹。
-def _fingerprint(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024*1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-@contextmanager
-def project_lock(directory):
-    # 锁由操作系统持有，句柄关闭时释放；磁盘上留有 .workflow.lock 并不表示仍有任务运行。
-    with (directory / ".workflow.lock").open("a+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-            if stream.tell() == 0:
-                stream.write(b"0")
-                stream.flush()
-            stream.seek(0)
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise BlockingIOError("工程正在生成或保存，请完成后重试。") from exc
-        else:
-            import fcntl
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise BlockingIOError("工程正在生成或保存，请完成后重试。") from exc
-        yield
 
 
 def run(args):

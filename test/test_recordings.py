@@ -12,7 +12,7 @@ import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from audio.native_capture import NativeCapture, calibration_track, estimate_delay, guide_track
+from audio.native_capture import CapturedAudio, NativeCapture, calibration_track, estimate_delay, guide_track
 from audio.recording import RATE, assemble, mixdown, settings
 from core.workflow import project_lock, write_project
 from web.recordings import RecordingProject, device_preferences
@@ -38,7 +38,8 @@ class RecordingTests(unittest.TestCase):
         return self.project.request(dict(action=action, revision=self.revision, **fields),
                                     samples.tobytes() if samples is not None else None)
 
-    def test_native_channel_and_last_short_block(self):
+    @patch("audio.engine.available", return_value=False)
+    def test_native_channel_and_last_short_block(self, _available):
         import sounddevice as sd
         guide = np.ones((6, 2), dtype="float32") * .1
         device = dict(hostapi=0, max_input_channels=2, max_output_channels=2)
@@ -62,12 +63,45 @@ class RecordingTests(unittest.TestCase):
             np.testing.assert_allclose(output[2:], 0)
             self.assertEqual((cap.position, cap.overruns), (6, 1))
             self.assertAlmostEqual(cap.peak, .3)
+            self.assertAlmostEqual(cap.poll()["rms"], .3)
             cap.close()
+            self.assertFalse(cap.result().samples.flags.writeable)
             stream.return_value.close.assert_called_once()
 
+    @patch("audio.engine.available", return_value=False)
+    def test_device_request_to_saved_take_and_playback(self, _available):
+        """只替换声卡驱动，实际运行声卡回调、状态轮询、工程保存与回听重采样。"""
+        import sounddevice as sd
+        device = dict(hostapi=0, max_input_channels=2, max_output_channels=2)
+        with patch.object(sd, "query_devices", return_value=device), \
+                patch.object(sd, "query_hostapis", return_value=dict(name="test")), \
+                patch.object(sd, "Stream") as stream:
+            job = self.request("start", first=1, last=1, input=0, output=1, channel=2, rate=44100, block=512)
+            callback = stream.call_args.kwargs["callback"]
+            block = np.zeros((512, 2), dtype="float32")
+            block[:, 1] = -.25
+            output = np.empty_like(block)
+            status = SimpleNamespace(input_overflow=False, output_underflow=False)
+            for _ in range(230):
+                callback(block, output, 512, None, status)
+            info = self.request("poll", session=job["session"])
+            self.assertAlmostEqual(info["position"], 230*512/44100-job["lead"])
+            self.assertEqual((info["peak"], info["rms"], info["level"]), (.25, .25, .25))
+            saved = self.request("finish", session=job["session"])
+            stream.return_value.close.assert_called_once()
+        path = self.project.take_path(saved["added"])
+        info = sf.info(path)
+        self.assertEqual((info.samplerate, info.channels, info.subtype), (44100, 1, "FLOAT"))
+        self.assertEqual(info.frames, 230*512-round((job["lead"]-1.25)*44100))
+        replay = self.request("play", first=1, last=1, take=saved["added"])
+        pcm, rate = sf.read(io.BytesIO(replay))
+        # 本例三个相邻音均为 A4。练习谱在同音重奏前留 25 ms，回听遵循该选区。
+        self.assertEqual((rate, len(pcm)), (48000, round((.5-.025)*48000)))
+        np.testing.assert_allclose(pcm, -.25, atol=.001)
+
     def test_early_finish_retries_busy_project_and_keeps_complete_phrase(self):
-        cap = SimpleNamespace(rate=RATE, zero=0, position=int(.7*RATE), error=None,
-                              audio=np.zeros(RATE, dtype="float32"), overruns=0, close=lambda: None)
+        audio = CapturedAudio(np.zeros(int(.7*RATE), dtype="float32"), RATE, 0, 0)
+        cap = SimpleNamespace(result=lambda: audio, close=lambda: None)
         self.project.active = dict(session="abc", capture=cap, measuring=False, delay=0, spans=[
             dict(id=3, start=.5, end=1.), dict(id=7, start=1., end=1.5)])
         with patch("web.recordings.project_lock", side_effect=[BlockingIOError(), project_lock(self.root)]):

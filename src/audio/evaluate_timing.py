@@ -7,7 +7,8 @@ import mido
 import numpy as np
 
 from core.project import calibration_state, read_project
-from core.workflow import _assets, write_json
+from core.media import resolve_inputs
+from core.store import write_json
 from exports.midi import midi_bytes
 
 from .pitch_only import align_recordings
@@ -68,7 +69,7 @@ def fresh_timing(folder):
     args = SimpleNamespace(folder=folder, original=None, backing=None, score=None, background=None,
                            do="C4", score_on_original=False, source_shift="auto", bpm=None,
                            backing_shift="auto", quantize=False)
-    args.score, args.original, args.backing, _ = _assets(args)
+    args.score, args.original, args.backing, _ = resolve_inputs(args)
     args.same_timeline = args.original == args.backing
     return align_recordings(args, {}, automatic=True)
 

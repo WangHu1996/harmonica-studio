@@ -23,3 +23,30 @@ jobs:
           PYTHONIOENCODING: utf-8
           FFMPEG: C:\ProgramData\chocolatey\bin\ffmpeg.exe
         run: python -m unittest discover -s test -p "test_*.py" -v
+      - name: Build and verify optional C++ audio module
+        env:
+          PYTHONIOENCODING: utf-8
+          FFMPEG: C:\ProgramData\chocolatey\bin\ffmpeg.exe
+        run: |
+          python -m pip install -r requirements-dev.txt
+          cmake -S . -B build/native "-DPython_EXECUTABLE=$(python -c 'import sys;print(sys.executable)')"
+          cmake --build build/native --config Release --parallel
+          ctest --test-dir build/native -C Release --output-on-failure --no-tests=error
+          cmake --install build/native --config Release --prefix src
+          python -c "import sys; sys.path.insert(0, 'src'); from audio import engine, meter; assert engine.available() and meter.BACKEND == 'native'"
+          python -m unittest discover -s test -p "test_*.py"
+      - name: Audio benchmark smoke test
+        run: python tools/benchmark.py --runs 2
+
+  timeline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: git diff --exit-code -- src/web/static/timeline.js src/web/static/playback.js
+      - run: npm run bench

@@ -1,18 +1,26 @@
 """PortAudio 全双工采集。伴奏、提示音和输入共用同一条采样时钟。"""
 import time
+from dataclasses import dataclass
 
 import numpy as np
 from scipy import signal
 
-from .recording import RATE, PAD, stereo
+from . import engine
+from .meter import levels
+from .pcm import MIX_RATE as RATE, stereo
+from .recording import PAD
 
 
 def devices():
     import sounddevice as sd
 
-    apis = sd.query_hostapis()
+    try:
+        apis = sd.query_hostapis()
+        entries = sd.query_devices()
+    except sd.PortAudioError as exc:
+        raise ValueError(f"无法枚举声卡。{exc}") from exc
     result = []
-    for item in sd.query_devices():
+    for item in entries:
         api = apis[item["hostapi"]]
         index = item["index"]
         result.append(dict(id=index, name=item["name"], api=api["name"], rate=int(item["default_samplerate"]),
@@ -80,6 +88,34 @@ def estimate_delay(guide, recorded, rate):
     raise ValueError("回录信号不足或延迟不稳定，请让麦克风靠近播放设备，或手动填写毫秒数。")
 
 
+@dataclass(frozen=True)
+class CapturedAudio:
+    """已停录的只读视图。zero 为首个目标音相对于原始缓冲起点的帧数。"""
+    samples: np.ndarray
+    rate: int
+    zero: int
+    overruns: int
+
+    def take(self):
+        begin = max(0, self.zero-round((PAD+.5)*self.rate))
+        return self.samples[begin:], (self.zero-begin)/self.rate
+
+
+def open_session(config, *, measuring, backing, start, end, beat, volume):
+    """设备、提示轨和计时由音频层管理，调用方只负责会话编号和落盘。"""
+    import sounddevice as sd
+
+    rate = config["rate"]
+    if measuring:
+        guide, zero = calibration_track(rate), 0
+    else:
+        guide, zero = guide_track(backing, start, end, beat, rate, volume)
+    try:
+        return NativeCapture(config, guide, zero)
+    except sd.PortAudioError as exc:
+        raise ValueError(f"无法启动声卡，请检查设备、通道和采样率。{exc}") from exc
+
+
 class NativeCapture:
     def __init__(self, config, guide, zero):
         import sounddevice as sd
@@ -97,7 +133,7 @@ class NativeCapture:
         self.zero = zero
         self.rate = rate
         self.position = 0
-        self.audio = np.zeros(len(guide), dtype="float32")
+        self.engine = None
         self.overruns = 0
         self.peak = 0.
         self.heartbeat = time.monotonic()
@@ -122,14 +158,65 @@ class NativeCapture:
             if end == len(guide):
                 raise sd.CallbackStop
 
-        self.stream = sd.Stream(device=(entry, output), samplerate=rate, blocksize=config["block"],
-                                channels=(min(inputs["max_input_channels"], max(2, channel+1)), channels),
-                                dtype="float32", extra_settings=extra, callback=callback)
+        input_count = min(inputs["max_input_channels"], max(2, channel+1))
+        params = dict(device=(entry, output), samplerate=rate, blocksize=config["block"],
+                      channels=(input_count, channels), extra_settings=extra)
+        if engine.available():
+            self.engine = engine.AudioEngine(rate, len(guide), channels, input_count, channel)
+            self.engine.add(np.ascontiguousarray(guide, dtype=np.float32))
+            self.audio = self.engine.samples
+            self.stream = engine.open_stream(self.engine, "duplex", **params)
+            self.engine.heartbeat()
+        else:
+            self.audio = np.zeros(len(guide), dtype="float32")
+            self.stream = sd.Stream(dtype="float32", callback=callback, **params)
         try:
             self.stream.start()
         except Exception:
             self.stream.close()
             raise
+
+    @property
+    def lead(self):
+        return self.zero/self.rate
+
+    def expired(self):
+        return time.monotonic()-self.heartbeat > 10
+
+    def _sync(self):
+        if self.engine is None:
+            return
+        info = self.engine.status()
+        self.position = info["position"]
+        self.overruns = info["overruns"]
+        self.peak = info["peak"]
+        if info["expired"]:
+            self.error = "录音页已断开，设备已停止。"
+
+    def poll(self):
+        """仅在控制线程读取已写完的帧。返回 None 表示采集已结束。"""
+        self.heartbeat = time.monotonic()
+        if not self.stream.active:
+            return None
+        if self.engine is not None:
+            self.engine.heartbeat()
+            self._sync()
+        pos = self.position
+        level, rms = levels(self.audio[max(0, pos-self.rate//10):pos])
+        return dict(position=(pos-self.zero)/self.rate, peak=self.peak, level=level, rms=rms,
+                    overruns=self.overruns, samples=self.audio[max(0, pos-2048):pos].tolist())
+
+    def result(self):
+        self._sync()
+        if self.error:
+            raise ValueError(self.error)
+        samples = self.audio[:self.position].view()
+        samples.flags.writeable = False
+        return CapturedAudio(samples, self.rate, self.zero, self.overruns)
+
+    def measured_delay(self):
+        capture = self.result()
+        return estimate_delay(self.guide, capture.samples, self.rate)
 
     def close(self):
         try:

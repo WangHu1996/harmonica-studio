@@ -1,5 +1,4 @@
 """Loopback timing editor. All times edited here use the soundtrack file clock."""
-import hashlib
 import json
 import math
 import secrets
@@ -9,11 +8,13 @@ import webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from audio.review_audio import audio_for_review, playback_grid, practice_backing, wav_bytes
-from core.project import calibration_state, compact_note, compact_project, notes_by_phrase, read_project
-from core.workflow import project_lock, project_media, save_midi_project, write_json, write_project
+from audio.review_audio import audio_for_review, playback_grid, practice_backing
+from audio.pcm import wav_bytes
+from core.project import calibration_state, compact_note, notes_by_phrase, read_project
+from core.media import project_media
+from core.store import fingerprint, snapshot, project_lock, save_midi_project, write_json, write_project
 from exports.jianpu import label as score_label
-from exports.midi import MIDI_LENGTHS, MIDI_SUBDIVISION, MIDI_TONES, midi_bytes, standard_midi
+from exports.midi import HARMONICA_SYNTH, MIDI_LENGTHS, MIDI_SUBDIVISION, MIDI_TONES, midi_bytes, standard_midi
 from exports.subtitles import make_ass
 
 from .local_web import STATIC_DIR, LocalHandler
@@ -21,7 +22,6 @@ from .local_web import STATIC_DIR, LocalHandler
 
 MIXER_TRACKS = ("original", "backing", "midi", "click")
 # 网页合成音没有独立的 GM Program。省略工程的 midi_program 时，网页用口琴1，MIDI 文件仍用 GM 22。
-HARMONICA_SYNTH = -1
 
 
 # 浏览器按从 1 开始的音符序号提交起止秒数。修改作用于读出的工程对象，通过整曲检查后才落盘。
@@ -259,6 +259,8 @@ def practice_score(data):
 
 def build_handler(project, original_override=None, *, studio=False, folder=None):
     from .recordings import RecordingProject
+    from .playback import Playback
+    from audio.engine import available
 
     doc = (project / "notes.json" if project.is_dir() else project).resolve()
     initial = read_project(doc)
@@ -278,6 +280,8 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
         ("/microphone.js", "microphone.js", "text/javascript; charset=utf-8"),
         ("/mic-capture.js", "mic-capture.js", "text/javascript; charset=utf-8"),
         ("/midi-sample.js", "midi-sample.js", "text/javascript; charset=utf-8"),
+        ("/playback.js", "playback.js", "text/javascript; charset=utf-8"),
+        ("/timeline.js", "timeline.js", "text/javascript; charset=utf-8"),
         ("/web-ui.css", "web-ui.css", "text/css; charset=utf-8"),
     )}
     if studio:
@@ -321,8 +325,13 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
         except (OSError, ValueError, KeyError, TypeError):
             return {}
 
+    player = Playback(initial["duration"], audio=review_audio, recordings=recordings)
+
     class Handler(LocalHandler):
-        close_recording = staticmethod(recordings.cancel)
+        @staticmethod
+        def close_recording():
+            player.close()
+            recordings.cancel()
 
         # 根路径返回本地页面，/project 返回时间表与版本，/soundtrack 和可选的 /original 供试听。
         def do_GET(self):
@@ -352,44 +361,42 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
             if self.path == "/project":
                 try:
                     _, _, origin, kind = review_audio()
-                    raw = doc.read_bytes()
-                    project_data = compact_project(json.loads(raw.decode("utf-8-sig")))
+                    project_data, revision = snapshot(doc)
                     project_data.update(original=str(original), backing=str(target))
-                    return self.send_json(200, dict(project=project_data, grid=project_grid(project_data), origin=origin, alignment=kind,
+                    return self.send_json(200, dict(project=project_data, native_audio=available(), grid=project_grid(project_data), origin=origin, alignment=kind,
                                           mixer=read_mixer(), midi_tones=tones, default_midi_program=HARMONICA_SYNTH,
                                           has_midi=midi_file.is_file(),
-                                          revision=hashlib.sha256(raw).hexdigest(), token=token))
+                                          revision=revision, token=token))
                 except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
                     return self.send_json(400, {"error": str(exc)})
             if self.path == "/practice-score":
                 try:
                     with lock, project_lock(doc.parent):
-                        raw = doc.read_bytes()
-                        data = compact_project(json.loads(raw.decode("utf-8-sig")))
+                        data, revision = snapshot(doc)
                         if not midi_file.is_file() or not calibration_state(data)[2]:
                             return self.send_json(409, {"error": "请先生成 MIDI 并确认整曲已校准。"})
                         phrases = practice_score(data)
                     program = data.get("midi_program", HARMONICA_SYNTH)
-                    return self.send_json(200, dict(phrases=phrases, token=token, duration=data["duration"],
+                    return self.send_json(200, dict(phrases=phrases, native_audio=available(), token=token, duration=data["duration"],
                                                   beat=data.get("beat_seconds", .5),
                                                   hold_beats=PRACTICE_HOLD_BEATS,
                                                   midi_tones=tones, midi_program=program,
                                                   has_backing=bool(target and target.is_file()),
                                                   backing_level=read_mixer().get("backing", 65),
                                                   title=data.get("title") or (original.stem if original else doc.parent.name),
-                                                  revision=hashlib.sha256(raw).hexdigest()))
+                                                  revision=revision))
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     return self.send_json(400, {"error": str(exc)})
             self.send_error(404)
 
         def do_POST(self):
-            if self.path == "/recordings":
+            if self.path in ("/recordings", "/engine"):
                 if not self.valid_host() or self.headers.get("X-Review-Key") != token:
                     return self.send_error(403)
                 try:
                     size = int(self.headers.get("Content-Length", "0"))
                     upload = self.headers.get("X-Take")
-                    limit = int((initial["duration"]+4)*192000*4) if upload else 65536
+                    limit = 2000000 if self.path == "/engine" else (int((initial["duration"]+4)*192000*4) if upload else 65536)
                     if not 0 < size <= limit:
                         raise ValueError("录音请求长度无效")
                     body = self.rfile.read(size)
@@ -398,7 +405,17 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                     request = json.loads(upload or body)
                     if not isinstance(request, dict) or bool(upload) != (request.get("action") == "upload"):
                         raise ValueError("录音请求格式无效")
-                    result = recordings.request(request, body if upload else None)
+                    if self.path == "/engine":
+                        return self.send_json(200, player.request(request))
+                    if request["action"] == "mix_input":
+                        raise ValueError("无效的录音请求")
+                    if request["action"] in ("start", "calibrate"):
+                        # 打开双工设备前原子地释放输出流，防止并发试听抢占设备。
+                        with player.lock:
+                            player.close()
+                            result = recordings.request(request)
+                    else:
+                        result = recordings.request(request, body if upload else None)
                     if isinstance(result, bytes):
                         return self.reply(200, "audio/wav", result)
                     return self.send_json(200, result)
@@ -421,10 +438,9 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                     return self.send_json(200, {})
                 # 线程锁协调本服务的各个请求，工程锁协调其他进程；取锁后再读磁盘并比较版本。
                 with lock, project_lock(doc.parent):
-                    raw = doc.read_bytes()
-                    if req["revision"] != hashlib.sha256(raw).hexdigest():
+                    data, revision = snapshot(doc)
+                    if req["revision"] != revision:
                         return self.send_json(409, {"error": "另一处已修改时间表，请刷新后重试。"})
-                    data = compact_project(json.loads(raw.decode("utf-8-sig")))
                     saved_program = data.get("midi_program", HARMONICA_SYNTH)
                     program = req.get("midi_program", saved_program)
                     if "midi_program" in req:
@@ -459,7 +475,7 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                         save_midi_project(doc, data)
                     else:
                         write_project(doc, data)
-                    revision = hashlib.sha256(doc.read_bytes()).hexdigest()
+                    revision = fingerprint(doc)
                 self.send_json(200, dict(revision=revision, calibrated=data["calibrated"], midi_updated=midi_updated,
                                          calibrated_phrases=data["calibrated_phrases"], has_midi=midi_file.is_file()))
             except (ValueError, KeyError, TypeError, OSError, IndexError) as exc:
@@ -480,3 +496,5 @@ def serve(project, no_browser, original_override=None, *, practice=False):
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            server.RequestHandlerClass.close_recording()

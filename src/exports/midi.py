@@ -7,6 +7,7 @@ import mido
 PPQ = 960
 MIDI_SUBDIVISION = 8
 DEFAULT_MIDI_PROGRAM = 22
+HARMONICA_SYNTH = -1
 # (General MIDI 编号, 音色名称, 试听采样是否循环延音)
 MIDI_TONES = (
     (22, "口琴2", True), (0, "三角钢琴", False), (21, "手风琴", True),

@@ -5,8 +5,10 @@ import os
 import secrets
 
 from audio.transcribe import Song
-from audio.review_audio import wav_bytes
-from core import project, workflow
+from audio.engine import available
+from .playback import Playback
+from audio.pcm import wav_bytes
+from core import project, store, workflow
 
 
 def bounds(row, duration):
@@ -48,9 +50,10 @@ class Transcription:
             raise ValueError("请先选择原曲。没有伴奏时可勾选「用原曲作伴奏」。")
         self.assets = dict(original=original.resolve(), backing=backing.resolve())
         self.song = Song(**self.assets)
+        self.player = Playback(self.song.duration, wave=self.song.wave)
         self.token = secrets.token_hex(12)
         # 草稿绑定两条音轨，移动歌曲目录后仍可读回。
-        signature = "".join(workflow._fingerprint(p) for p in self.assets.values())
+        signature = "".join(store.fingerprint(p) for p in self.assets.values())
         self.key = hashlib.sha256(signature.encode()).hexdigest()[:16]
         self.file = self.out / f"扒谱草稿-{self.key}.json"
 
@@ -63,10 +66,12 @@ class Transcription:
         song = self.song
         action = req["action"]
         if action == "open":
-            return dict(token=self.token, duration=song.duration, draft=self.read(),
+            return dict(token=self.token, native_audio=available(), duration=song.duration, draft=self.read(),
                         cancel=not song.single and song.offset is not None, single=song.single)
         if req.get("token") != self.token:
             raise ValueError("素材已更换，请重新打开扒谱页。")
+        if action == "engine":
+            return self.player.request(req["control"])
         if action == "audio":
             return wav_bytes(song.wave)
         if action == "recognize":
@@ -76,14 +81,14 @@ class Transcription:
                 raise ValueError("请检查音域，超过 90 秒的选段请拆成短句。")
             return dict(notes=song.recognize(start, end, low, high, req["cancel"]))
         self.out.mkdir(parents=True, exist_ok=True)
-        with workflow.project_lock(self.out):
+        with store.project_lock(self.out):
             draft = self.read()
             if draft["revision"] != req["revision"]:
                 raise ValueError("其他窗口已修改草稿，请刷新页面。")
             if action == "save":
                 validate(req["phrases"], song.duration)
                 draft.update(phrases=req["phrases"], revision=draft["revision"]+1)
-                workflow.write_json(self.file, draft)
+                store.write_json(self.file, draft)
                 return dict(revision=draft["revision"])
             if action != "create" or not draft["phrases"]:
                 raise ValueError("请先划分乐句。")
@@ -91,7 +96,7 @@ class Transcription:
             bpm = float(req["bpm"]) if req.get("bpm") else None
             if bpm is not None and not 20 <= bpm <= 320:
                 raise ValueError("BPM 应在 20 到 320 之间。")
-            workflow.check_midi_generation(self.out, "replace" if req.get("replace") is True else "new")
+            store.check_midi_generation(self.out, "replace" if req.get("replace") is True else "new")
             data = song.project(draft["phrases"], bpm, req.get("snap", True))
             data.update(title=project.song_name(self.fields["title"], self.fields["folder"]),
                         layout=workflow.LAYOUT.copy())
@@ -103,8 +108,8 @@ class Transcription:
                         data[key] = str(path)
             from .review import validate_notes
             validate_notes(data)
-            workflow.backup_midi_project(self.out)
-            workflow.save_midi_project(project.notes_path(self.out), project.compact_project(data))
+            store.backup_midi_project(self.out)
+            store.save_midi_project(project.notes_path(self.out), project.compact_project(data))
             if studio.editor:
                 studio.editor.close_recording()
                 studio.editor = None

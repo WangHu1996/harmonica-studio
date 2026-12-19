@@ -54,6 +54,7 @@ function updateMode() {
       `漏按和多按会中断连击，每次多按扣一个音满分的 ${extraPenalty}%。`;
 }
 function clock(run, eventTime = performance.now()) {
+  if (run.native) return (run.from ?? 0)+run.native.read()*run.speed;
   // 对准实际播放到的采样位置，供落块和按键共用。
   const stamp = audio.getOutputTimestamp?.();
   const now = stamp?.performanceTime > 0 && audio.state === 'running'
@@ -211,6 +212,7 @@ async function loadScore() {
       el('backingVolume').value = fresh.backing_level;
     }
     score = fresh;
+    NativeAudio.setup(fresh.native_audio,fresh.token);
     album = null;
     backingBuffers.clear();
     updateBackingVolume();
@@ -275,6 +277,7 @@ function startBacking(run, buffer) {
 function updateBackingVolume() {
   const level = Number(el('backingVolume').value);
   el('backingLevel').value = level+'%';
+  game?.native?.gains({backing:level/100});
   if (backingGain) backingGain.gain.setTargetAtTime(level/100, audio.currentTime, .015);
 }
 
@@ -312,7 +315,25 @@ async function start(mode, from, until) {
     }
     const tone = score.midi_tones.find(tone => tone.program === Number(el('midiProgram').value));
     const speed = mode === 'replay' ? last.speed : Number(el('speed').value);
-    const [sample, backing] = await Promise.all([
+    const notes = mode === 'replay' ? last.notes : chart.notes;
+    const practicing = mode === 'practice' || mode === 'record';
+    const lead = practicing ? 3*score.beat : Math.max(0, -notes[0].start);
+    const end = mode === 'replay' && micMode() ? until ?? last.end : Math.max(chart.end, duration(notes));
+    const offset = micMode() ? last?.micGrade.offset ?? micOffset(notes) : 0;
+    // 键盘实时触发和浏览器麦克风练习继续由同一 Web Audio 时钟驱动。
+    let native = null;
+    const saved = mode==='replay' && micMode() && last.saved && speed===1;
+    if (saved || mode==='reference' || (mode==='replay' && !micMode())) {
+      const begin = from ?? -lead;
+      native = await NativeAudio.play({
+        scene:saved?'take':'reference',start:begin,end,speed,offset:chart.start,
+        layer:el('backing').checked?'backing':'off',gains:{backing:Number(el('backingVolume').value)/100},
+        program:tone.program,preserve:micMode(),revision:score.revision,...recRange(),take:last?.saved,
+        notes:saved ? [] : notes.map(n=>({start:n.start,end:n.end,pitch:micMode()?n.written_pitch+offset:n.pitch}))
+      },(end-begin)/speed);
+      if (native) from = begin;
+    }
+    const [sample, backing] = native ? [null,null] : await Promise.all([
       tone.synth || (micMode() && mode !== 'reference') ? null : bank(tone.program),
       el('backing').checked ? loadBacking(speed) : null
     ]);
@@ -320,15 +341,14 @@ async function start(mode, from, until) {
       status('正在连接麦克风，请允许访问…');
       microphone = await openMicrophone(audio);
     }
-    const notes = mode === 'replay' ? last.notes : chart.notes;
-    const practicing = mode === 'practice' || mode === 'record';
-    const lead = practicing ? 3*score.beat : Math.max(0, -notes[0].start);
-    const end = mode === 'replay' && micMode() ? until ?? last.end : Math.max(chart.end, duration(notes));
-    const offset = micMode() ? last?.micGrade.offset ?? micOffset(notes) : 0;
-    game = {mode, chart, notes, speed, offset, from, start:audio.currentTime+.08+(lead-(from ?? 0))/speed, sample, tone, end,
+    game = {mode, chart, notes, native, speed, offset, from, start:audio.currentTime+.08+(lead-(from ?? 0))/speed, sample, tone, end,
             deadline:end+(practicing ? .45 : .06)*speed,
             nodes:[], held:new Map(), recorded:[], frame:null};
     clearJudgements();
+    if (native) {
+      game.frame = requestAnimationFrame(step);
+      return;
+    }
     if (backing) startBacking(game, backing);
     if (practicing) {
       if (microphone) {
@@ -418,6 +438,7 @@ function stop(completed = false) {
     positionReplay(completed ? run.end : Math.max(run.from ?? 0,clock(run)));
   }
   for (const key of run.held.keys()) release(key, undefined, false);
+  run.native?.stop();
   cancelAnimationFrame(run.frame);
   run.nodes.forEach(node => node.stop());
   game = null;
@@ -460,7 +481,7 @@ function step() {
       if (delta > tailWindows.at(-1)) judgeTail(game, held, 'Miss', '松键过晚');
     }
   }
-  if (time >= game.deadline) { stop(true); return; }
+  if (time >= game.deadline || game.native?.finished) { stop(true); return; }
   if (game.mode === 'replay' && micMode()) positionReplay(Math.max(game.from ?? 0,Math.min(time,game.end)));
   if (game.mode === 'practice' || game.mode === 'record') {
     const prompt = game.mode === 'record' ? '录音中 · 跟随金线吹奏' : '跟着落块按键';
@@ -475,14 +496,12 @@ function step() {
   game.frame = requestAnimationFrame(step);
 }
 
-function surface(element) {
-  const {width, height} = element.getBoundingClientRect(), ratio = window.devicePixelRatio || 1;
-  const w = Math.max(1, Math.round(width*ratio)), h = Math.max(1, Math.round(height*ratio));
-  if (element.width !== w || element.height !== h) { element.width = w; element.height = h; }
-  const paint = element.getContext('2d');
-  paint.setTransform(ratio,0,0,ratio,0,0);
-  paint.clearRect(0,0,width,height);
-  return {paint, width, height};
+const {surface} = Timeline;
+
+function comparisonView(take,width) {
+  const start = Math.min(0, take.notes[0]?.start ?? 0);
+  const end = take.micGrade ? take.end : Math.max(duration(take.notes), chart.end, .1);
+  return {start,end,gutter:comparisonLeft,width:Math.max(1,width-comparisonLeft-comparisonRight)};
 }
 
 function draw() {
@@ -546,9 +565,9 @@ function drawComparison() {
   const last = attempt(), target = chart;
   if (!last || !target) return;
   const {paint, width} = surface(el('comparison'));
-  const left = comparisonLeft, start = Math.min(0, last.notes[0]?.start ?? 0);
-  const end = last.micGrade ? last.end : Math.max(duration(last.notes), target.end, .1);
-  const x = t => left + (t-start)*(width-left-comparisonRight)/(end-start);
+  const view = comparisonView(last,width);
+  const end = view.end;
+  const x = t => Timeline.timeToX(t,view);
   for (const [label, notes, top] of [['基准',target.notes,15], ['我的演奏',last.notes,52]]) {
     paint.font = '13px sans-serif'; paint.fillStyle = '#24434f';
     paint.fillText(label,9,top+15);

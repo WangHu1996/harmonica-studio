@@ -34,6 +34,10 @@ const DURATIONS = [0.125, 0.25, 0.375, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
 // 起止时间各保留四位小数。相邻拍点最多相差一个存储单位，吸附后仍贴住真实边界。
 const TIME_ROUNDING = .0001 + 1e-9;
 
+function trackLevels() {
+  return Object.fromEntries(Object.keys(mixer).map(name=>[name,Number(el('volume-'+name).value)/100]));
+}
+
 function setupMixer(levels) {
   const limiter = context.createDynamicsCompressor();
   limiter.threshold.value = -5;
@@ -50,6 +54,7 @@ function setupMixer(levels) {
     el('level-'+name).textContent = slider.value+'%';
     slider.oninput = () => {
       const level = Number(slider.value)/100;
+      playback?.native?.gains(trackLevels());
       const active = playback && (name === el('track').value || (name === 'midi' && playback.events) ||
                                  (name === 'click' && el('click').checked));
       if (active) {
@@ -159,6 +164,7 @@ function overlapBounds(adjustment = grid.adjustment) {
 }
 
 function currentTime() {
+  if (playback?.native) return Math.min(playback.end,playback.start+playback.native.read()*playback.rate);
   return playback ? Math.min(playback.end, playback.start + Math.max(0, context.currentTime - playback.clock) * playback.rate) : position;
 }
 
@@ -221,13 +227,7 @@ function pitchDetails(note) {
   return ` · ${written}试听 ${pitchName(pitch)}（MIDI ${pitch}）`;
 }
 
-function timeToX(time, view) {
-  return view.gutter + (time-view.start)*view.width/(view.end-view.start);
-}
-
-function xToTime(x, view) {
-  return view.start + (x-view.gutter)*(view.end-view.start)/view.width;
-}
+const {timeToX, xToTime} = Timeline;
 
 function noteTop(note, view) {
   return view.lanes ? view.bar + (view.lanes.high - midiPitch(note))*view.lanes.step + 1 : view.bar;
@@ -743,8 +743,9 @@ function choose(i, seekThere = true) {
 
 function stop() {
   playRequest++;
-  if (!playback) return;
+  if (!playback) { NativeAudio.stop(); return; }
   position = currentTime();
+  NativeAudio.stop();
   cancelAnimationFrame(playback.animation);
   playback.nodes.forEach(node => { try { node.stop(); } catch (_) {} });
   playback = null;
@@ -806,8 +807,7 @@ async function play(start, end) {
     const synth = layer === 'off' || el('synth').checked;
     const program = midiProgram;
     const tone = midiTones.get(program);
-    const [events, sample] = await Promise.all([synth ? midiEvents() : null,
-      synth && !tone.synth ? loadMidiTone(program) : null, context.resume()]);
+    const [events] = await Promise.all([synth ? midiEvents() : null, context.resume()]);
     if (request !== playRequest) return;
     if (events && program !== midiProgram) return play(start, end);
     const max = timelineEnd();
@@ -815,44 +815,57 @@ async function play(start, end) {
     end = clamp(end ?? max, 0, max);
     if (end - start < .01) { message('当前位置已到试听边界。'); return; }
     const rate = Number(el('speed').value);
-    const clock = context.currentTime + .045;
+    let clock;
     const nodes = [];
     const useOriginal = layer === 'original' && !!buffers.original;
     const buffer = useOriginal ? buffers.original : buffers.backing;
     const zero = useOriginal ? origin + grid.adjustment : 0;
     const soundStart = Math.max(start, zero), soundEnd = Math.min(end, zero + buffer.duration);
-    if (layer !== 'off' && soundEnd > soundStart) {
-      const track = context.createBufferSource();
-      track.buffer = buffer;
-      track.playbackRate.value = rate;
-      track.connect(mixer[layer]);
-      track.start(clock+(soundStart-start)/rate, soundStart-zero);
-      track.stop(clock+(soundEnd-start)/rate);
-      nodes.push(track);
-    }
-    if (events) {
-      for (const n of events) {
-        if (n.start >= end) break;
-        const left = Math.max(start, n.start), right = Math.min(end, n.end);
-        if (right <= left) continue;
-        const p = useOriginal ? n.pitch - (data.backing_shift || 0) : n.pitch;
-        const at = clock+(left-start)/rate, len = (right-left)/rate;
-        const voice = startMidiVoice(context, mixer.midi, tone, sample, p, at, len, left-n.start, rate);
-        if (voice) nodes.push(...voice.sources);
+    const native = await NativeAudio.play({
+      scene:'review',start,end,speed:rate,layer,program,offset:-zero,gains:trackLevels(),
+      notes:events?.filter(n=>n.end>start && n.start<end).map(n=>({
+        start:n.start,end:n.end,pitch:n.pitch-(useOriginal ? data.backing_shift || 0 : 0)
+      })),
+      beat:el('click').checked ? 60/grid.bpm : 0,phase:grid.phase
+    }, (end-start)/rate);
+    if (request !== playRequest) return;
+    if (!native) {
+      const sample = synth && !tone.synth ? await loadMidiTone(program) : null;
+      if (request !== playRequest) return;
+      clock = context.currentTime + .045;
+      if (layer !== 'off' && soundEnd > soundStart) {
+        const track = context.createBufferSource();
+        track.buffer = buffer;
+        track.playbackRate.value = rate;
+        track.connect(mixer[layer]);
+        track.start(clock+(soundStart-start)/rate, soundStart-zero);
+        track.stop(clock+(soundEnd-start)/rate);
+        nodes.push(track);
+      }
+      if (events) {
+        for (const n of events) {
+          if (n.start >= end) break;
+          const left = Math.max(start, n.start), right = Math.min(end, n.end);
+          if (right <= left) continue;
+          const p = useOriginal ? n.pitch - (data.backing_shift || 0) : n.pitch;
+          const at = clock+(left-start)/rate, len = (right-left)/rate;
+          const voice = startMidiVoice(context, mixer.midi, tone, sample, p, at, len, left-n.start, rate);
+          if (voice) nodes.push(...voice.sources);
+        }
+      }
+      if (el('click').checked) {
+        const beat = 60 / grid.bpm;
+        for (let k = Math.ceil((start-grid.phase)/beat - 1e-6); ; k++) {
+          const t = grid.phase + k * beat;
+          if (t >= end) break;
+          connectSoftTone(nodes, 1175, clock+Math.max(0,t-start)/rate, .035, .22, 'sine',mixer.click);
+        }
       }
     }
-    if (el('click').checked) {
-      const beat = 60 / grid.bpm;
-      for (let k = Math.ceil((start-grid.phase)/beat - 1e-6); ; k++) {
-        const t = grid.phase + k * beat;
-        if (t >= end) break;
-        connectSoftTone(nodes, 1175, clock+Math.max(0,t-start)/rate, .035, .22, 'sine',mixer.click);
-      }
-    }
-    playback = {nodes, start, end, rate, clock, events};
+    playback = {nodes, start, end, rate, clock, events, native};
     el('play').textContent = '暂停';
     const animate = () => {
-      if (currentTime() >= end) {
+      if (native ? native.finished : currentTime() >= end) {
         stop();
         draw();
       } else {
@@ -1002,22 +1015,6 @@ function moveNotePitches(d, pixels) {
   for (const i of d.indices) setNotePitch(data.notes[i], d.before.notes[i], delta);
 }
 
-function drawWave(buffer, zero, a, b, width, y, color, amp, left) {
-  const samples = buffer.getChannelData(0), rate = buffer.sampleRate;
-  paint.strokeStyle = color;
-  paint.beginPath();
-  for (let px = 0; px < width; px++) {
-    const start = Math.max(0, Math.floor((a+(b-a)*px/width-zero)*rate));
-    const end = Math.min(samples.length, Math.ceil((a+(b-a)*(px+1)/width-zero)*rate));
-    if (end <= start) continue;
-    let lo = 0, hi = 0, step = Math.max(1, Math.floor((end-start)/16));
-    for (let i = start; i < end; i += step) { lo = Math.min(lo,samples[i]); hi = Math.max(hi,samples[i]); }
-    paint.moveTo(left+px+.5,y+lo*amp);
-    paint.lineTo(left+px+.5,y+hi*amp+.3);
-  }
-  paint.stroke();
-}
-
 function drawPitchLanes(view) {
   const {low, high, step} = view.lanes;
   const selectedPitch = midiPitch(data.notes[selected]);
@@ -1053,14 +1050,8 @@ function draw() {
   }
   const L = canvasView(), a = L.start, b = L.end;
   const width = Math.max(1, Math.round(L.rect.width));
-  const ratio = window.devicePixelRatio || 1;
   canvas.style.height = L.height+'px';
-  if (canvas.width !== Math.round(width*ratio) || canvas.height !== Math.round(L.height*ratio)) {
-    canvas.width = Math.round(width*ratio);
-    canvas.height = Math.round(L.height*ratio);
-  }
-  paint.setTransform(ratio,0,0,ratio,0,0);
-  paint.clearRect(0,0,width,L.height);
+  Timeline.surface(canvas,{width,height:L.height});
   if (L.lanes) drawPitchLanes(L);
   paint.save();
   paint.beginPath(); paint.rect(L.gutter,0,L.width,L.height); paint.clip();
@@ -1077,9 +1068,9 @@ function draw() {
       paint.fillText(time.toFixed(2), x+2, L.top);
     }
   }
-  drawWave(buffers.original || buffers.backing, buffers.original ? origin+grid.adjustment : 0,
-           a,b,L.width,L.wave1,'#36637b',L.amp,L.gutter);
-  if (buffers.original) drawWave(buffers.backing,0,a,b,L.width,L.wave2,'#7a8880',L.amp,L.gutter);
+  Timeline.drawWave(paint,buffers.original || buffers.backing,L,buffers.original ? origin+grid.adjustment : 0,
+                    L.wave1,L.amp,'#36637b');
+  if (buffers.original) Timeline.drawWave(paint,buffers.backing,L,0,L.wave2,L.amp,'#7a8880');
   paint.fillStyle = '#334c58'; paint.font = Math.round(12*zoomY)+'px sans-serif';
   paint.fillText('原曲',L.gutter+6,L.label1);
   if (buffers.original) paint.fillText('伴奏',L.gutter+6,L.label2);
@@ -1585,6 +1576,7 @@ async function main() {
   baseline = capture();
   rebuildRanges();
   context = new AudioContext();
+  NativeAudio.setup(info.native_audio,token);
   setupMixer(info.mixer || {});
   const [backing,original] = await Promise.all([loadAudio('/soundtrack'),
     alignment==='single' ? Promise.resolve(null) : loadAudio('/original')]);

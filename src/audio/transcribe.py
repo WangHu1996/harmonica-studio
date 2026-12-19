@@ -5,7 +5,8 @@ from scipy.signal import find_peaks
 
 from .alignment import RATE, audio_features, mapping, pitch_shift, transpose
 from .features import beat_grid, difference_audio, model_features
-from .pitch_only import STEP, decode, shared_offset
+from .pitch_only import STEP, shared_offset
+from .pcm import decode
 from .quantize import quantize
 
 

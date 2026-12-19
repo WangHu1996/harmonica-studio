@@ -69,6 +69,7 @@ fieldset{border:0;margin:0;padding:0;min-width:0}button[hidden],label[hidden]{di
     <label>音轨 <select id="track"><option value="original">原曲</option><option value="backing">伴奏</option><option value="off">仅 MIDI</option></select></label>
     <label><input id="synth" type="checkbox" checked> 叠听 MIDI</label><label><input id="click" type="checkbox"> 节拍器</label>
     <label>MIDI 音色 <select id="midiProgram"></select></label>
+    <label title="选择下次试听的输出方式，正式录音使用所选声卡">试听输出 <select id="audioBackend" disabled><option value="native">C++ 声卡</option><option value="web" selected>浏览器</option></select></label>
     <label>播放速度 <select id="speed"><option>1</option><option>0.75</option><option>0.5</option></select> 倍</label>
     <label><input id="follow" type="checkbox" checked> 随动</label>
   </div>
@@ -151,6 +152,8 @@ fieldset{border:0;margin:0;padding:0;min-width:0}button[hidden],label[hidden]{di
   </details>
 </section>
 </fieldset>
+<script src="timeline.js" defer></script>
+<script src="playback.js" defer></script>
 <script src="midi-sample.js" defer></script>
 <script src="review.js" defer></script>
 </html>

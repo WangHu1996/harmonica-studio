@@ -1,12 +1,10 @@
 """Prepare aligned recordings and WAV playback for the timing editor."""
-import io
 import math
-import wave
 
 import numpy as np
 
 from .alignment import RATE, audio_features, mapping, pitch_shift, transpose
-from .pitch_only import decode
+from .pcm import decode, wav_bytes
 
 LISTEN_RATE = RATE
 
@@ -90,11 +88,3 @@ def playback_grid(data, soundtrack):
             phase = 0.
     return {"bpm": 60 / beat, "phase": phase % beat if "beat_phase" not in data else phase,
             "adjustment": data.get("review_sync_seconds", 0.)}
-
-
-def wav_bytes(samples):
-    stream = io.BytesIO()
-    with wave.open(stream, "wb") as wav:
-        wav.setparams((1, 2, LISTEN_RATE, 0, "NONE", "PCM"))
-        wav.writeframes((np.clip(samples, -1., 1.) * 32767).astype("<i2").tobytes())
-    return stream.getvalue()

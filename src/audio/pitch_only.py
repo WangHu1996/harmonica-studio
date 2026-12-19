@@ -1,12 +1,10 @@
 """Align a pitch sequence without assuming written durations or a beat grid."""
 import re
-import subprocess
 
 import numpy as np
 
-from core.ffmpeg import NO_WINDOW, ffmpeg
-
-from .alignment import RATE, audio_features, mapping, pitch_shift, transpose
+from .pcm import ANALYSIS_RATE as RATE, decode
+from .alignment import audio_features, mapping, pitch_shift, transpose
 
 
 # 本模块逐音分析用 160 个采样点一帧（10 毫秒）；列 k 对应 MIDI 音高 BASE+k。
@@ -65,16 +63,6 @@ def read_compact(path):
             left, right = ("(", ")") if octave < 0 else ("[", "]")
             note.update(pitch=pitch, label=left * abs(octave) + names[degree] + right * abs(octave))
     return notes
-
-
-# 从第一条音轨解码出 16 kHz 单声道浮点样本。这里的采样率用于分析，成片仍读取原始音轨文件。
-def decode(path):
-    raw = subprocess.check_output([ffmpeg(), "-v", "error", "-nostdin", "-i", str(path),
-                                   "-map", "0:a:0", "-ac", "1", "-ar", str(RATE), "-f", "f32le", "-"], **NO_WINDOW)
-    x = np.frombuffer(raw, dtype="<f4")
-    if len(x) < RATE or not np.isfinite(x).all() or np.max(abs(x)) < 1e-6:
-        raise ValueError(f"No usable audio in {path}")
-    return x
 
 
 def shared_offset(x, y):
