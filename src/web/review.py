@@ -5,7 +5,6 @@ import secrets
 import subprocess
 import threading
 import webbrowser
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from audio.review_audio import audio_for_review, playback_grid, practice_backing
@@ -17,7 +16,7 @@ from exports.jianpu import label as score_label
 from exports.midi import HARMONICA_SYNTH, MIDI_LENGTHS, MIDI_SUBDIVISION, MIDI_TONES, midi_bytes, standard_midi
 from exports.subtitles import make_ass
 
-from .local_web import STATIC_DIR, LocalHandler
+from .local_web import API_ERRORS, STATIC_DIR, LocalHandler, loopback_server, static_files
 
 
 MIXER_TRACKS = ("original", "backing", "midi", "click")
@@ -271,7 +270,7 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
     # 保存需要本次会话的 token，以及页面读入工程时的文件版本。
     token = secrets.token_urlsafe(24)
     lock = threading.RLock()
-    static = {route: ((STATIC_DIR / name).read_bytes(), mime) for route, name, mime in (
+    static = static_files((
         ("/", "review.html", "text/html; charset=utf-8"),
         ("/practice", "practice.html", "text/html; charset=utf-8"),
         ("/review.js", "review.js", "text/javascript; charset=utf-8"),
@@ -283,7 +282,13 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
         ("/playback.js", "playback.js", "text/javascript; charset=utf-8"),
         ("/timeline.js", "timeline.js", "text/javascript; charset=utf-8"),
         ("/web-ui.css", "web-ui.css", "text/css; charset=utf-8"),
-    )}
+        ("/recording.js", "recording.js", "text/javascript; charset=utf-8"),
+        ("/audio-controls.js", "audio-controls.js", "text/javascript; charset=utf-8"),
+        ("/score-format.js", "score-format.js", "text/javascript; charset=utf-8"),
+        ("/practice-rules.js", "practice-rules.js", "text/javascript; charset=utf-8"),
+        ("/template-store.js", "template-store.js", "text/javascript; charset=utf-8"),
+        ("/review-geometry.js", "review-geometry.js", "text/javascript; charset=utf-8"),
+    ))
     if studio:
         for route in ("/", "/practice"):
             html, mime = static[route]
@@ -335,10 +340,8 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
 
         # 根路径返回本地页面，/project 返回时间表与版本，/soundtrack 和可选的 /original 供试听。
         def do_GET(self):
-            if not self.valid_host():
-                return self.send_error(403)
-            if self.path == "/recording.js":
-                return self.reply(200, "text/javascript; charset=utf-8", (STATIC_DIR / "recording.js").read_bytes())
+            if not self.local_only():
+                return
             if self.path in static:
                 body, mime = static[self.path]
                 return self.reply(200, mime, body)
@@ -351,7 +354,7 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                         return self.reply(200, "audio/wav", practice_backing(target, speed))
                     tracks, _, _, _ = review_audio()
                     return self.reply(200, "audio/wav", tracks[self.path])
-                except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+                except API_ERRORS as exc:
                     return self.send_json(400, {"error": str(exc)})
             if self.path in tone_assets:
                 try:
@@ -367,7 +370,7 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                                           mixer=read_mixer(), midi_tones=tones, default_midi_program=HARMONICA_SYNTH,
                                           has_midi=midi_file.is_file(),
                                           revision=revision, token=token))
-                except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+                except API_ERRORS as exc:
                     return self.send_json(400, {"error": str(exc)})
             if self.path == "/practice-score":
                 try:
@@ -385,24 +388,22 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                                                   backing_level=read_mixer().get("backing", 65),
                                                   title=data.get("title") or (original.stem if original else doc.parent.name),
                                                   revision=revision))
-                except (OSError, ValueError, KeyError, TypeError) as exc:
+                except API_ERRORS as exc:
                     return self.send_json(400, {"error": str(exc)})
             self.send_error(404)
 
         def do_POST(self):
             if self.path in ("/recordings", "/engine"):
-                if not self.valid_host() or self.headers.get("X-Review-Key") != token:
-                    return self.send_error(403)
+                if not self.authorized("X-Review-Key", token):
+                    return
                 try:
-                    size = int(self.headers.get("Content-Length", "0"))
                     upload = self.headers.get("X-Take")
                     limit = 2000000 if self.path == "/engine" else (int((initial["duration"]+4)*192000*4) if upload else 65536)
-                    if not 0 < size <= limit:
-                        raise ValueError("录音请求长度无效")
-                    body = self.rfile.read(size)
-                    if len(body) != size:
-                        raise ValueError("录音数据传输不完整")
-                    request = json.loads(upload or body)
+                    body = self.read_body(limit, "录音请求")
+                    try:
+                        request = json.loads(upload or body)
+                    except ValueError as exc:
+                        raise ValueError(f"录音请求格式无效：{exc}") from exc
                     if not isinstance(request, dict) or bool(upload) != (request.get("action") == "upload"):
                         raise ValueError("录音请求格式无效")
                     if self.path == "/engine":
@@ -419,16 +420,14 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                     if isinstance(result, bytes):
                         return self.reply(200, "audio/wav", result)
                     return self.send_json(200, result)
-                except (ValueError, KeyError, TypeError, OSError, RuntimeError, ImportError,
-                        subprocess.CalledProcessError, OverflowError) as exc:
+                except API_ERRORS as exc:
                     return self.send_json(400, {"error": str(exc)})
-            if self.path not in ("/save", "/midi", "/midi-preview", "/mixer") or not self.valid_host() or self.headers.get("X-Review-Key") != token:
-                return self.send_error(403)
+            if self.path not in ("/save", "/midi", "/midi-preview", "/mixer"):
+                return self.send_error(404)
+            if not self.authorized("X-Review-Key", token):
+                return
             try:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 4000000:
-                    raise ValueError("请求大小无效")
-                req = json.loads(self.rfile.read(size))
+                req = self.read_json(4000000)
                 if self.path == "/mixer":
                     levels = {name: req[name] for name in MIXER_TRACKS}
                     if any(type(v) is not int or not 0 <= v <= 150 for v in levels.values()):
@@ -478,7 +477,7 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
                     revision = fingerprint(doc)
                 self.send_json(200, dict(revision=revision, calibrated=data["calibrated"], midi_updated=midi_updated,
                                          calibrated_phrases=data["calibrated_phrases"], has_midi=midi_file.is_file()))
-            except (ValueError, KeyError, TypeError, OSError, IndexError) as exc:
+            except API_ERRORS as exc:
                 self.send_json(400, {"error": str(exc)})
 
     return Handler
@@ -486,7 +485,7 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
 
 def serve(project, no_browser, original_override=None, *, practice=False):
     # 绑定回环地址并由操作系统分配可用端口；终端打印的地址只用于本次校时。
-    with ThreadingHTTPServer(("127.0.0.1", 0), build_handler(project, original_override)) as server:
+    with loopback_server(build_handler(project, original_override)) as server:
         host = f"127.0.0.1:{server.server_port}"
         url = f"http://{host}/"
         print(f"{url}  (Ctrl+C to close)", flush=True)

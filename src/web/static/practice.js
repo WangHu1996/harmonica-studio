@@ -4,16 +4,9 @@ const el = id => document.getElementById(id);
 const canvas = el('fallingNotes');
 const keys = [];
 const tones = new Map(), attempts = new Map();
-const keyLetters = 'DFGHJK';
-const keyColors = ['#ff929f', '#ffba75', '#ffe27d', '#6fdcba', '#7ccfff', '#c3a6ff'];
-const timingGrades = ['Perfect', 'Good', 'Normal'];
-const headWindows = [35, 80, 150];
-const tailWindows = [90, 150, 220];
-const headWeight = 80, tailWeight = 20, extraPenalty = 5;
-const maximumScore = 1_000_000;
-const judgementValues = {Perfect: 1, Good: .75, Normal: .5, Miss: 0};
-const judgementColors = {Perfect: '#ffe287', Good: '#9deacf', Normal: '#bfceff', Miss: '#ff9da6'};
-const ranks = [[.98, 'SSS'], [.95, 'SS'], [.9, 'S'], [.8, 'A'], [.7, 'B'], [.6, 'C'], [0, 'D']];
+// 练习评分规则（时间窗、得分、等级、键位）见 frontend/practice-rules.ts → practice-rules.js。
+const {keyLetters, keyColors, timingGrades, headWindows, tailWindows, headWeight,
+  tailWeight, extraPenalty, maximumScore, judgementValues, judgementColors} = PracticeRules;
 const scoreFormat = new Intl.NumberFormat('zh-CN');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 let score, chart, audio, output, backingGain, game, loading = false;
@@ -61,17 +54,14 @@ function clock(run, eventTime = performance.now()) {
     ? stamp.contextTime + (eventTime-stamp.performanceTime)/1000 : audio.currentTime;
   return (now-run.start)*run.speed;
 }
-function duration(notes) { return notes.reduce((end, note) => Math.max(end, note.end), 0); }
+function duration(notes) { return PracticeRules.duration(notes); }
 
 function timingGrade(delta, windows) {
-  const index = windows.findIndex(limit => Math.abs(delta) <= limit);
-  return timingGrades[index] ?? 'Miss';
+  return PracticeRules.timingGrade(delta, windows);
 }
 
 function scoreTotal(grading) {
-  if (!grading) return 0;
-  const points = grading.points - extraPenalty*grading.extra;
-  return Math.round(maximumScore*Math.max(0, points)/((headWeight+tailWeight)*grading.heads.length));
+  return PracticeRules.scoreTotal(grading);
 }
 
 function renderLiveScore(grading = attempt()?.grading) {
@@ -102,35 +92,24 @@ function feedback(run, kind, grade, key, detail) {
 }
 
 function timingDetail(delta) {
-  const ms = Math.round(Math.abs(delta));
-  return ms ? `${delta < 0 ? '早' : '晚'} ${ms} ms` : '对拍';
+  return PracticeRules.timingDetail(delta);
 }
 
 function judgeHead(run, index, grade, detail) {
   const grading = run.grading;
-  grading.heads[index] = grade;
-  grading.counts[grade]++;
-  grading.combo = grade === 'Miss' ? 0 : grading.combo+1;
-  grading.maxCombo = Math.max(grading.combo, grading.maxCombo);
-  const weight = run.notes[index].hold ? headWeight : headWeight+tailWeight;
-  grading.points += weight*judgementValues[grade];
+  PracticeRules.applyHead(grading, run.notes, index, grade);
   feedback(run, 'head', grade, run.notes[index].key, detail);
   renderLiveScore(grading);
 }
 
 function missOverdueHeads(run, time) {
-  const grading = run.grading;
-  while (grading.nextMiss < run.notes.length) {
-    const index = grading.nextMiss;
-    if ((time-run.notes[index].start)*1000/run.speed <= headWindows.at(-1)) break;
-    grading.nextMiss++;
-    if (!grading.heads[index]) judgeHead(run, index, 'Miss', '漏按');
-  }
+  for (const index of PracticeRules.overdueHeads(run.grading, run.notes, time, run.speed))
+    judgeHead(run, index, 'Miss', '漏按');
 }
 
 function judgeTail(run, held, grade, detail) {
   held.tailJudged = true;
-  run.grading.points += tailWeight*judgementValues[grade];
+  PracticeRules.applyTail(run.grading, grade);
   feedback(run, 'tail', grade, held.played.key, detail);
   renderLiveScore(run.grading);
 }
@@ -401,30 +380,23 @@ async function start(mode, from, until) {
 function press(key, eventTime) {
   const run = game;
   if (run?.mode !== 'practice' || run.held.has(key)) return;
-  const time = clock(run, eventTime), window = headWindows.at(-1);
-  if (time*1000/run.speed < -window || time >= run.deadline) return;
+  const time = clock(run, eventTime);
+  // 判定规则（时间窗、命中/多按、同键最近音）在 frontend/practice-rules.ts；这里只做副作用。
+  if (!PracticeRules.pressAllowed(time, run.speed, run.deadline)) return;
   missOverdueHeads(run, time);
-  let hit = -1, best = Infinity;
-  let sameKey, nearest = Infinity;
-  run.chart.notes.forEach((note, index) => {
-    if (note.key !== key) return;
-    const error = Math.abs((time-note.start)*1000/run.speed);
-    if (error < nearest) { sameKey = note; nearest = error; }
-    if (!run.grading.heads[index] && error <= window && error < best) { hit = index; best = error; }
-  });
-  if (hit >= 0) {
-    const delta = (time-run.notes[hit].start)*1000/run.speed;
-    judgeHead(run, hit, timingGrade(delta, headWindows), timingDetail(delta));
+  const decision = PracticeRules.pressDecision(run.chart.notes, run.grading, key, time, run.speed);
+  if (decision.hit >= 0) {
+    judgeHead(run, decision.hit, decision.grade, decision.detail);
   } else {
     run.grading.extra++;
     run.grading.combo = 0;
     feedback(run, 'head', 'Miss', key, '多按');
     renderLiveScore(run.grading);
   }
-  const target = run.notes[hit] ?? sameKey ?? run.notes[0];
+  const target = run.notes[decision.target];
   const {pitch, label} = target;
   const voice = run.native ? run.native.key(key,pitch) : startMidiVoice(audio, output, run.tone, run.sample, pitch, audio.currentTime, Infinity, 0, run.speed);
-  const played = {key, pitch, label, start:time, end:time, hit, hold:hit >= 0 && target.hold};
+  const played = {key, pitch, label, start:time, end:time, hit:decision.hit, hold:decision.hit >= 0 && target.hold};
   run.recorded.push(played);
   run.held.set(key, {played, voice});
   keys[key-1].setAttribute('aria-pressed', 'true');
@@ -438,8 +410,8 @@ function release(key, eventTime, scoreRelease = true) {
   run.held.delete(key);
   keys[key-1].setAttribute('aria-pressed', 'false');
   if (scoreRelease && !held.tailJudged && held.played.hold) {
-    const delta = (held.played.end-run.notes[held.played.hit].end)*1000/run.speed;
-    judgeTail(run, held, timingGrade(delta, tailWindows), timingDetail(delta));
+    const tail = PracticeRules.tailDecision(held.played, run.notes, run.speed);
+    judgeTail(run, held, tail.grade, tail.detail);
   }
 }
 
@@ -612,7 +584,7 @@ function renderResult() {
   if (!last) return;
   if (last.micGrade) {
     const {total,hits,results} = last.micGrade;
-    const [,rank] = ranks.find(([minimum]) => total >= minimum*100);
+    const rank = PracticeRules.rankFor(total / 100);
     el('resultRank').textContent = rank;
     el('resultRank').dataset.tier = rank.startsWith('S') ? 'top' : '';
     el('resultScore').textContent = total+' / 100';
@@ -641,7 +613,7 @@ function renderResult() {
   const target = chart.notes, suggestions = [];
   const {counts, extra, maxCombo} = last.grading, missed = counts.Miss;
   const total = scoreTotal(last.grading);
-  const [, rank] = ranks.find(([minimum]) => total >= minimum*maximumScore);
+  const rank = PracticeRules.rankFor(total / maximumScore);
   el('resultRank').textContent = rank;
   el('resultRank').dataset.tier = rank.startsWith('S') ? 'top' : '';
   el('resultScore').textContent = scoreFormat.format(total);
@@ -688,7 +660,7 @@ for (let key = 1; key <= keyLetters.length; key++) {
 }
 
 function keyboardKey(event) {
-  return event.code.startsWith('Key') && event.code.length === 4 ? keyLetters.indexOf(event.code[3])+1 : 0;
+  return PracticeRules.keyboardKey(event.code);
 }
 document.addEventListener('keydown', event => {
   if (game?.mode !== 'practice' || event.ctrlKey || event.metaKey || event.altKey) return;

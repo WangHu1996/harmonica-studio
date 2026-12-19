@@ -3,11 +3,12 @@
 const el = id => document.getElementById(id);
 const canvas = el('timeline');
 const paint = canvas.getContext('2d');
-const round = t => Math.round(t * 10000) / 10000;
+// 四位小数舍入、拍长与音名规则来自 frontend/score-format.ts → score-format.js。
+const round = ScoreFormat.round;
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const message = text => { el('status').textContent = text; };
-const PITCH_NAMES = ['C','C♯','D','E♭','E','F','F♯','G','G♯','A','B♭','B'];
-const DEGREE_SEMITONES = [0, 2, 4, 5, 7, 9, 11];
+const PITCH_NAMES = ScoreFormat.PITCH_NAMES;
+const DEGREE_SEMITONES = ScoreFormat.DEGREE_SEMITONES;
 
 let data, token, revision, alignment, origin, buffers, context, grid, savedGrid, hasMidi;
 let ranges = [], row = 0, selected = 0, confirmed, calibrated, baseline, history = [], rowOf = [];
@@ -30,9 +31,9 @@ let pitchView = false;
 let free = null;
 const mixer = {};
 // 拖动音符时长度只取这些标准时值（单位：拍），与 MIDI 导出的时值表一致。
-const DURATIONS = [0.125, 0.25, 0.375, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
+const DURATIONS = ScoreFormat.DURATIONS;
 // 起止时间各保留四位小数。相邻拍点最多相差一个存储单位，吸附后仍贴住真实边界。
-const TIME_ROUNDING = .0001 + 1e-9;
+const TIME_ROUNDING = ScoreFormat.TIME_ROUNDING;
 
 function trackLevels() {
   return Object.fromEntries(Object.keys(mixer).map(name=>[name,Number(el('volume-'+name).value)/100]));
@@ -169,55 +170,36 @@ function currentTime() {
 }
 
 function snap(time) {
-  const div = Number(el('snap').value);
-  const step = 60 / grid.bpm / div;
-  return round(div ? grid.phase + Math.round((time - grid.phase) / step) * step : time);
+  return ScoreFormat.snapTime(time, grid, Number(el('snap').value));
 }
 
 function nearestGridInside(time, lo, hi) {
-  const div = Number(el('snap').value);
-  if (!div) return round(clamp(time, lo, hi));
-  const step = 60 / grid.bpm / div;
-  const nearest = clamp(Math.round((time-grid.phase)/step),
-                        Math.ceil((lo-grid.phase)/step), Math.floor((hi-grid.phase)/step));
-  const snapped = round(grid.phase + nearest * step);
-  if (snapped < lo-.00005 || snapped > hi+.00005) throw Error('此处没有可用拍点，请选更细的拍格。');
-  return snapped;
+  return ScoreFormat.nearestGridInside(time, lo, hi, grid, Number(el('snap').value));
 }
 
 // 拖动音符时的吸附：位置按当前拍格，长度按标准时值，并限制在相邻音之间。
 function gridTime(time) {
-  const div = Number(el('snap').value);
-  if (!div) return time;
-  const step = 60 / grid.bpm / div;
-  return grid.phase + Math.round((time - grid.phase) / step) * step;
+  return ScoreFormat.dragTime(time, grid, Number(el('snap').value));
 }
 
 function fitLength(seconds, space) {
-  const beat = 60/grid.bpm;
-  const wanted = seconds/beat;
-  const fits = DURATIONS.filter(value => value*beat <= space+TIME_ROUNDING);
-  if (!fits.length) return space;
-  const value = fits.reduce((best, v) => Math.abs(v-wanted) < Math.abs(best-wanted) ? v : best);
-  return Math.min(space, value*beat);
+  return ScoreFormat.fitLength(seconds, space, grid.bpm);
 }
 
 function displayedBeatLength(note) {
-  const beat = 60/grid.bpm, length = note.end-note.start;
-  return DURATIONS.find(value => Math.abs(value*beat-length) <= TIME_ROUNDING) ?? round(length/beat);
+  return ScoreFormat.beatLength(note.end-note.start, grid.bpm);
 }
 
 function roundedEnd(time, limit) {
-  const end = round(time);
-  return end-limit <= TIME_ROUNDING ? Math.min(end, limit) : end;
+  return ScoreFormat.roundedEnd(time, limit);
 }
 
 function midiPitch(note) {
-  return note.backing_pitch ?? note.pitch;
+  return ScoreFormat.midiPitch(note);
 }
 
 function pitchName(pitch) {
-  return PITCH_NAMES[pitch % 12] + (Math.floor(pitch / 12) - 1);
+  return ScoreFormat.pitchName(pitch);
 }
 
 function pitchDetails(note) {
@@ -230,35 +212,16 @@ function pitchDetails(note) {
 const {timeToX, xToTime} = Timeline;
 
 function noteTop(note, view) {
-  return view.lanes ? view.bar + (view.lanes.high - midiPitch(note))*view.lanes.step + 1 : view.bar;
+  return ReviewGeometry.noteTop(note, view);
 }
 
 function hitNote(x, y, view, preferSelectedEdge = false) {
-  if (x < view.gutter || y < view.bar || y > view.noteBottom) return -1;
-  let exact = -1, near = -1, best = 6;
-  for (const i of view.indices) {
-    const n = data.notes[i];
-    const top = noteTop(n, view);
-    if (view.lanes && (y < top-1 || y >= top+view.barHeight+1)) continue;
-    if (preferSelectedEdge && i === selected && onNoteEdge(n, x, view)) return i;
-    const x0 = timeToX(n.start, view), x1 = timeToX(n.end, view);
-    if (x >= x0 && x <= x1) {
-      // 相邻两音共享边界时取左边那个，这样拖右边缘改的是前一个音的时值。
-      if (exact < 0) exact = i;
-    } else if (x >= x0-4 && (x <= x1+4 || onNoteEdge(n, x, view))) {
-      const distance = Math.abs(x-(x0+x1)/2);
-      if (near < 0 || distance < best) { near = i; best = distance; }
-    }
-  }
-  return exact >= 0 ? exact : near;
+  return ReviewGeometry.hitNote(data.notes, x, y, view, selected, preferSelectedEdge);
 }
 
-// 音符条右边缘的拖动感应区，宽音块最多 12 像素。
+// 音符条右边缘的拖动感应区（几何/命中检测在 frontend/review-geometry.ts → review-geometry.js）。
 function onNoteEdge(note, x, view) {
-  const right = timeToX(note.end, view);
-  const span = right - timeToX(note.start, view);
-  const grip = clamp(span*.4, 5, 12);
-  return x >= right-Math.min(grip, span/2) && x <= right+grip;
+  return ReviewGeometry.onNoteEdge(note, x, view);
 }
 
 // 拖动过程中同步下面的时值输入、当前音信息和选中高亮，不重建整行按钮。
@@ -399,18 +362,7 @@ function duplicatePicked() {
 
 // 列出同一音高的简谱写法，优先自然音，其次升号、降号。
 function noteSpellings(pitch) {
-  const labels = [];
-  for (const [sign, shift] of [['',0], ['#',1], ['b',-1]]) {
-    for (const [degree, semitones] of DEGREE_SEMITONES.entries()) {
-      const octave = (pitch-60-semitones-shift)/12;
-      if (!Number.isInteger(octave)) continue;
-      const label = sign + (degree+1);
-      const brackets = octave < 0 ? '()' : '[]';
-      const level = Math.abs(octave);
-      labels.push(brackets[0].repeat(level) + label + brackets[1].repeat(level));
-    }
-  }
-  return labels;
+  return ScoreFormat.noteSpellings(pitch);
 }
 
 function setNotePitch(note, original, semitones) {
@@ -422,8 +374,7 @@ function setNotePitch(note, original, semitones) {
 
 // 保持谱面音高和 MIDI 音高之间的移调，并同时限制在 MIDI 的有效范围。
 function transposeLimits(note) {
-  const midi = midiPitch(note);
-  return [-Math.min(note.pitch, midi), 127 - Math.max(note.pitch, midi)];
+  return ScoreFormat.transposeLimits(note);
 }
 
 function transpose(semitones) {
@@ -443,21 +394,16 @@ function transpose(semitones) {
 }
 
 // 节奏模板：存相对拍位与时值，套用时保留目标句的音高。
-const TEMPLATE_KEY = 'harmonicaTemplates';
+// 模板的解析/读写/拍位换算在 frontend/template-store.ts → template-store.js；存储由参数注入。
 function loadTemplates() {
-  try {
-    const list = JSON.parse(localStorage.getItem(TEMPLATE_KEY));
-    return Array.isArray(list) ? list : [];
-  } catch (_) { return []; }
+  return TemplateStore.read(localStorage);
 }
 function saveTemplates(list) {
-  try {
-    localStorage.setItem(TEMPLATE_KEY, JSON.stringify(list));
-    return true;
-  } catch (_) {
+  if (!TemplateStore.write(localStorage, list)) {
     message('无法更新节奏模板，请检查浏览器存储设置。');
     return false;
   }
+  return true;
 }
 function updateTemplateControls() {
   const unavailable = busy || el('templates').value === '';
@@ -478,8 +424,7 @@ function renderTemplates(list, selectedIndex = 0) {
 function saveTemplate() {
   if (busy || drag) return;
   const notes = ranges[row].map(i => data.notes[i]);
-  const beat = 60 / grid.bpm, base = notes[0].start;
-  const rhythm = notes.map(n => ({o: round((n.start - base) / beat), b: round((n.end - n.start) / beat)}));
+  const rhythm = TemplateStore.rhythmOf(notes, grid.bpm);
   const list = loadTemplates();
   list.push({name: `第 ${row+1} 句（${notes.length} 音）`, notes: rhythm});
   if (!saveTemplates(list)) return;
@@ -503,13 +448,8 @@ function applyTemplate() {
   const template = loadTemplates()[el('templates').selectedIndex];
   if (!template) { message('先存一个模板。'); return; }
   const targets = ranges[row].map(i => data.notes[i]);
-  const beat = 60 / grid.bpm, base = targets[0].start;
-  edit(() => template.notes.forEach((step, i) => {
-    const note = targets[i];
-    if (!note) return;
-    note.start = round(base + step.o * beat);
-    note.end = Math.min(round(note.start + Math.max(beat * .125, step.b * beat)), data.duration);
-  }), `已套用「${template.name}」到第 ${row+1} 句。`);
+  edit(() => TemplateStore.applyRhythm(targets, template.notes, grid.bpm, data.duration),
+       `已套用「${template.name}」到第 ${row+1} 句。`);
 }
 
 // 在播放头处插入一个指定音高的音；时值取「时值」输入框，找不到就按半拍。
@@ -605,11 +545,7 @@ function pasteClipboard() {
 
 function changes() {
   if (structureDirty || baseline.notes.length !== data.notes.length) return [];
-  return data.notes.flatMap((n, i) => {
-    const [start, end] = baseline.times[i];
-    return start !== n.start || end !== n.end
-      ? [{note:i+1, start:n.start, end:n.end}] : [];
-  });
+  return ScoreFormat.changedTimes(data.notes, baseline.times);
 }
 
 function gridChanged() {
@@ -623,7 +559,7 @@ function dirty() {
 }
 
 function spellingText(label) {
-  return String(label).replace(/[()（）\[\]【】]/g, '').replaceAll('♯', '#').replaceAll('♭', 'b');
+  return ScoreFormat.spellingText(label);
 }
 
 function renderSpelling(note) {
@@ -639,16 +575,7 @@ function renderSpelling(note) {
 
 function noteLabel(n) {
   // 从谱面音高推导八度，旧谱的分组写法（如 (67)）也能给每个音画出八度点。
-  const raw = spellingText(n.label);
-  const match = raw.match(/^([#b]?)([1-7])$/);
-  const shift = match?.[1] === '#' ? 1 : match?.[1] === 'b' ? -1 : 0;
-  let octave = match ? (n.pitch-60-DEGREE_SEMITONES[Number(match[2])-1]-shift)/12 : NaN;
-  if (!Number.isInteger(octave)) {
-    const label = String(n.label);
-    octave = (label.match(/[\[【]/g)?.length ?? 0) - (label.match(/[(（]/g)?.length ?? 0);
-  }
-  const text = raw.replaceAll('#', '♯').replaceAll('b', '♭');
-  return text + '\u0307'.repeat(Math.max(0, octave)) + '\u0323'.repeat(Math.max(0, -octave));
+  return ScoreFormat.noteLabel(n);
 }
 
 // 切换乐句时更新音符按钮与校准状态。

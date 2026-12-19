@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "build": "tsc -p frontend",
-    "test": "npm run build && node --test frontend/timeline.test.cjs",
+    "test": "npm run build && node --test frontend/timeline.test.cjs frontend/audio-controls.test.cjs frontend/score-format.test.cjs frontend/practice-rules.test.cjs frontend/template-store.test.cjs frontend/review-geometry.test.cjs",
     "bench": "node frontend/benchmark.cjs"
   },
   "devDependencies": {

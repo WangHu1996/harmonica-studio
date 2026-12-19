@@ -11,8 +11,9 @@ class CommandsTest(unittest.TestCase):
     def test_auto_minimal(self):
         argv = commands.auto_argv(["py"], "song", "out")
         self.assertEqual(argv[:5], ["py", "auto", "song", "--out", "out"])
-        self.assertIn("--style", argv)
+        self.assertNotIn("--style", argv)      # 未指定 -> 交给 render.json / 默认值
         self.assertNotIn("--badge", argv)
+        self.assertNotIn("--fps", argv)
 
     def test_auto_full(self):
         argv = commands.auto_argv(
@@ -34,8 +35,7 @@ class CommandsTest(unittest.TestCase):
 
     def test_render_and_jianpu(self):
         self.assertEqual(commands.render_argv(["py"], "n.json", mode="alpha_png"),
-                         ["py", "render", "n.json", "--fps", "30", "--size", "1920x1080",
-                          "--fit", "cover", "--alpha-png"])
+                         ["py", "render", "n.json", "--alpha-png"])
         self.assertEqual(commands.jianpu_argv(["py"], "out", pdf=True),
                          ["py", "jianpu", "out", "--pdf"])
 
@@ -43,6 +43,10 @@ class CommandsTest(unittest.TestCase):
         argv = commands.preview_argv(["py"], "n.json", badge=True, background="bg.png")
         self.assertIn("--badge", argv)
         self.assertIn("--background bg.png", " ".join(argv))
+
+    def test_explicit_false_badge_overrides_saved_setting(self):
+        argv = commands.auto_argv(["py"], "song", "out", badge=False)
+        self.assertIn("--no-badge", argv)
 
 
 if __name__ == "__main__":

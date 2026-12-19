@@ -29,7 +29,7 @@ src/
 │   └── fonts/     简谱和字幕使用的字体
 └── web/           本地工作台和校准服务
     └── static/    网页 HTML、CSS、JavaScript 和 MIDI 试听采样
-frontend/          公共时间轴 TypeScript 源码、测试和波形基准
+frontend/          公共前端 TypeScript 源码（时间轴/播放/滑杆参数）、测试和波形基准
 native/            C++20 音频扩展，由根目录 CMakeLists.txt 构建
 tools/             离线音频基准与打包工具
 test/              单元测试和流程测试
@@ -64,7 +64,8 @@ run.cmd auto 歌曲目录
 
 | 文件 | 内容 |
 | --- | --- |
-| `notes.json` | 逐音时间表、拍位、移调、工程签名、乐句及整曲校准状态。 [v1.0 字段说明](<notes.json 格式说明.md>) |
+| `notes.json` | 逐音时间表、拍位、移调、工程签名、乐句及整曲校准状态。 [v1.1 字段说明](<notes.json 格式说明.md>) |
+| `render.json` | 每工程的渲染设置：排版 `layout`、角标、视频几何与预留的 `effects`（不存在时用默认值） |
 | `notes.csv` | 在工程页点击 MIDI 一栏的「导出 CSV」时，从最新保存的 JSON 生成，可直接用 Excel 打开 |
 | `score.ass` | 双行动态谱字幕 |
 | `melody.mid` | 与成片同零点、按标准拍位导出的旋律 MIDI |
@@ -172,7 +173,7 @@ python -m unittest discover -s test -p test_pipeline.py -v
 
 ## 工程签名与复用
 
-没有 `format_version` 的旧工程可以直接打开和导出，保存校准或复用工程生成 MIDI 时会补写 `v1.0`。带有其他格式版本的工程会提示当前支持的版本。
+没有 `format_version` 的旧工程可以直接打开和导出：读取时按 v1.0 迁移（旧 `layout` 搬到 `render.json`）并补写 v1.1。带有其他格式版本的工程会提示当前支持的版本。
 
 `notes.json` 里的 `auto_inputs` 记录谱、原曲、伴奏、背景图的文件哈希，以及 `bpm`、`source_shift` 两个覆盖值：
 

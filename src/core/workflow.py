@@ -2,6 +2,7 @@
 import argparse
 import csv
 import io
+import json
 import math
 import os
 from pathlib import Path
@@ -11,23 +12,15 @@ from audio.pitch_only import align_recordings
 from exports.midi import project_midi_bytes
 from exports.subtitles import badge_event, make_ass, video
 
+from . import render_settings
 from .media import (AUDIO, IMAGES, VIDEOS, STYLE_PREVIEW, project_media, recording_files,
                     resolve_inputs as _assets, score_candidates, score_title_warning)
-from .project import calibration_state, compact_project, output_dir, read_project
+from .project import FORMAT_VERSION, calibration_state, compact_project, output_dir, read_project
 # 保留既有脚本使用的 workflow 接口，实际实现统一由 store 提供。
 from .store import (atomic_output, backup_midi_project, check_midi_generation, fingerprint as _fingerprint,
                     project_lock, save_midi_project, write_binary, write_json, write_project)
-
-
-# 新建自动工程的排版预设，坐标基于 1920×1080。row_gap 是两行中心距。
-LAYOUT = dict(placement="center", font_size=60, y=873, row_gap=103, accidental_scale=.65)
-# 排版样式模板：只覆盖字号/位置/行距，其余逻辑不变。
-STYLES = {
-    "默认": {},
-    "大字": dict(font_size=72, y=850, row_gap=122),
-    "紧凑": dict(font_size=52, y=890, row_gap=92),
-    "靠下": dict(font_size=62, y=880, row_gap=100),
-}
+# 渲染设置（layout/样式/视频几何）从 render.json 读取；这里重新导出以兼容既有调用。
+from .render_settings import LAYOUT, STYLES
 
 
 # 向主程序注册 auto 和 review；生成工程与人工校时可以分两次运行。
@@ -71,16 +64,18 @@ def register(commands):
     auto.add_argument("--alpha-png", action="store_true", help="also export a PNG sequence with alpha")
     auto.add_argument("--record", type=Path, help="recording used as the audio for the recording video")
     auto.add_argument("--title", help="song name used in output file names (default: folder name)")
-    auto.add_argument("--style", choices=tuple(STYLES), default="默认", help="layout preset")
+    # 渲染参数默认都不写进 argv（None）：未指定时沿用 render.json 里的值，再回退到代码默认。
+    auto.add_argument("--style", choices=tuple(STYLES), help="layout preset (saved to render.json)")
     auto.add_argument("--font-size", type=int, help="override the score font size")
-    auto.add_argument("--fps", type=int, default=30, help="video frame rate (default 30)")
-    auto.add_argument("--size", default="1920x1080", help="video size like 1920x1080 or 3840x2160")
-    auto.add_argument("--badge", action="store_true", help="keep a BPM/key badge on screen")
+    auto.add_argument("--fps", type=int, help="video frame rate (default 30)")
+    auto.add_argument("--size", help="video size like 1920x1080 or 3840x2160")
+    auto.add_argument("--badge", action="store_true", default=None, help="keep a BPM/key badge on screen")
+    auto.add_argument("--no-badge", dest="badge", action="store_false", help="turn the BPM/key badge off")
     auto.add_argument("--all", action="store_true", help="also export the jianpu PDF and the PNG sequence")
     auto.add_argument("--export", help="comma list: jianpu,video,record,alpha")
     auto.add_argument("--fit", choices=("cover", "contain", "stretch", "blur", "tile",
                              "铺满（裁切）", "完整（黑边）", "拉伸", "模糊铺底", "平铺"),
-                      default="cover", help="how the background image fills the frame")
+                      help="how the background image fills the frame")
     auto.add_argument("--reanalyze", action="store_true", help="recompute an automatic project without manual edits")
     auto.add_argument("--midi-write", choices=("new", "replace"), help=argparse.SUPPRESS)
     auto.add_argument("--bpm", type=float, help="override detected count-in tempo")
@@ -148,9 +143,10 @@ def _generate(args, inputs, out):
     saved = doc.exists()
     migrated = False
     if saved:
-        stored = read_project(doc)
+        on_disk = json.loads(doc.read_text(encoding="utf-8-sig")).get("format_version") or "v1.0"
+        stored = read_project(doc)      # v1.0 的 layout 会在这时转存到 render.json
         data = compact_project(stored)
-        migrated = data != stored or tuple(data) != tuple(stored)
+        migrated = on_disk != FORMAT_VERSION or data != stored or tuple(data) != tuple(stored)
         protected = data.get("timing_edited") or data["calibrated_phrases"]
         if args.reanalyze and ("auto_inputs" not in data or protected):
             raise ValueError("Keep the edited timing: choose a new --out for fresh analysis.")
@@ -180,7 +176,7 @@ def _generate(args, inputs, out):
         except (ImportError, FileNotFoundError) as exc:
             raise ValueError(f"Check the local automatic-mode dependencies in README.md: {exc}") from exc
         _progress(70, '逐音时间已算好')
-        data.update(auto_inputs=signature, layout=LAYOUT.copy(), title=title)
+        data.update(auto_inputs=signature, title=title)
         # 只补足首音前缺少的倒数时间。如果音频前奏已经有三拍，新增静音为零。
         data["intro_seconds"] = max(0., round(3*data["beat_seconds"] - data["notes"][0]["start"], 2))
     assets = {"backing": backing, "original": original}
@@ -194,13 +190,18 @@ def _generate(args, inputs, out):
             relative = str(path)
         moved |= data.get(key) != relative
         data[key] = relative
+    # 渲染设置：显式参数（CLI/界面）> render.json > 代码默认；解析结果写回 render.json。
+    # 这些参数不参与 auto_inputs 签名，改动它们不会触发重新分析。
+    render = render_settings.resolve(render_settings.load(out), render_settings.from_args(args))
+    render_settings.save(out, render)
+    layout = render_settings.subtitle_layout(render)
+    size, fps, fit = (render["video"][key] for key in ("size", "fps", "fit"))
     # lead 指字幕预显，intro_seconds 指新增静音。后者同时参与字幕时间和音频延迟计算。
     lead = max(2.4, 3*data["beat_seconds"])
     ass = out / "score.ass"
-    data.setdefault("layout", {})["badge"] = bool(getattr(args, "badge", False))
     data["title"] = title
-    body = make_ass(data, lead, 160)
-    body += badge_event(data, data["duration"] + float(data.get("intro_seconds") or 0))
+    body = make_ass(data, lead, 160, layout)
+    body += badge_event(data, data["duration"] + float(data.get("intro_seconds") or 0), layout)
     _progress(78, '字幕已生成')
     guarded_midi = getattr(args, "midi_write", None)
     if guarded_midi:
@@ -230,19 +231,19 @@ def _generate(args, inputs, out):
         if args.alpha:
             master = out / f"{title} 透明通道.mov"
             video(ass, None, master, data["duration"], intro=intro, alpha=True,
-                  size=args.size, fps=args.fps,
+                  size=size, fps=fps,
                   progress=lambda f: _progress(86 + int(2 * f), f'透明通道 {f*100:.0f}%'))
             print(master, flush=True)
         if args.alpha_preview:
             preview = out / f"{title} 透明通道.webm"
             video(ass, None, preview, data["duration"], intro=intro, preview=True,
-                  size=args.size, fps=args.fps,
+                  size=size, fps=fps,
                   progress=lambda f: _progress(87 + int(1 * f), f'透明通道 {f*100:.0f}%'))
             print(preview, flush=True)
         if getattr(args, "alpha_png", False):
             folder = out / f"{title} PNG序列"
             video(ass, None, folder, data["duration"], intro=intro, png=True,
-                  size=args.size, fps=args.fps,
+                  size=size, fps=fps,
                   progress=lambda f: _progress(94 + int(5 * f), f'PNG 序列 {f*100:.0f}%'))
             print(folder, flush=True)
     if "jianpu" in wanted:
@@ -258,7 +259,7 @@ def _generate(args, inputs, out):
         video(ass, backing, clip, data["duration"],
               None if is_video else background, intro,
               background_video=background if is_video else None,
-              size=args.size, fps=args.fps, fit=args.fit,
+              size=size, fps=fps, fit=fit,
               progress=lambda f: _progress(int(f * 100) if wanted else 86 + int(6 * f),
                                            f'正在压制视频 {f*100:.0f}%'))
         print(clip, flush=True)
@@ -274,7 +275,7 @@ def _generate(args, inputs, out):
         video(ass, record, clip, data["duration"],
               None if is_video_bg else background, intro,
               background_video=background if is_video_bg else None,
-              size=args.size, fps=args.fps, fit=args.fit,
+              size=size, fps=fps, fit=fit,
               progress=lambda f: _progress(int(f * 100) if wanted else 92 + int(3 * f),
                                            f'录音视频 {f*100:.0f}%'))
         print(clip, flush=True)
@@ -282,7 +283,7 @@ def _generate(args, inputs, out):
         _progress(0, '一键导出：透明 PNG 序列')
         print('导出透明 PNG 序列…', flush=True)
         video(ass, None, out / f"{title} PNG序列", data["duration"], intro=intro, png=True,
-              size=args.size, fps=args.fps,
+              size=size, fps=fps,
               progress=lambda f: _progress(int(f * 100) if wanted else 96 + int(3 * f),
                                            f'PNG 序列 {f*100:.0f}%'))
         print(out / f"{title} PNG序列", flush=True)

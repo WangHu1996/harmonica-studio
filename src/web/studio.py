@@ -1,6 +1,5 @@
 """Single-window browser UI for local projects and export jobs."""
 from collections import deque
-from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,7 @@ import webbrowser
 from core import commands, media, project, store, workflow
 from exports.fonts import DEFAULT_SCORE_FONT, available_score_fonts
 
-from .local_web import STATIC_DIR, LocalHandler
+from .local_web import API_ERRORS, LocalHandler, loopback_server, static_files
 
 
 FIELDS = ("folder", "out", "original", "score", "backing", "background", "record", "title")
@@ -385,7 +384,13 @@ class Studio:
             raise ValueError(f"找不到背景文件：{background}")
         motion = background is not None and background.suffix.lower() in media.VIDEOS
         picture, background_video = (None, background) if motion else (background, None)
-        size, fps, fit = (settings[key] for key in ("size", "fps", "fit"))
+        from core import render_settings
+        # 渲染设置：界面的显式值 > 工程的 render.json > 代码默认（排版/几何统一走 resolve）。
+        overrides = {key: settings.get(key) for key in
+                     ("style", "font_size", "score_font", "badge", "size", "fps", "fit")}
+        render = render_settings.resolve(render_settings.load(out), overrides)
+        layout = render_settings.subtitle_layout(render)
+        size, fps, fit = (render["video"][key] for key in ("size", "fps", "fit"))
         stages = {"sheet": "导出简谱 PDF", "sheet_png": "导出简谱图片", "video": "生成伴奏视频",
                   "record": "生成录音视频", "alpha": "导出透明字幕通道", "preview": "生成样式预览"}
         record = root / Path(fields["record"]).expanduser() if fields["record"] else None
@@ -399,12 +404,9 @@ class Studio:
         with tempfile.TemporaryDirectory(prefix="harmonica-render-") as temporary:
             ass = Path(temporary) / "score.ass"
             if any(task not in ("sheet", "sheet_png") for task in tasks):
-                layout = {**data.get("layout", {}), **workflow.STYLES[settings["style"]],
-                          "font_size": settings["font_size"], "badge": settings["badge"],
-                          "score_font": settings["score_font"]}
-                render_data = {**data, "title": title, "layout": layout}
-                body = make_ass(render_data, max(2.4, 3*data.get("beat_seconds", .5)), 160)
-                body += badge_event(render_data, duration+intro)
+                render_data = {**data, "title": title}
+                body = make_ass(render_data, max(2.4, 3*data.get("beat_seconds", .5)), 160, layout)
+                body += badge_event(render_data, duration+intro, layout)
                 ass.write_text(body, encoding="utf-8-sig")
                 if any(task in ("video", "record", "alpha") for task in tasks):
                     with store.atomic_output(out / "score.ass", "w", encoding="utf-8-sig") as stream:
@@ -439,7 +441,7 @@ class Studio:
 
 def serve(initial="", no_browser=False, *, desktop=False):
     studio = Studio(initial or project.load_last())
-    static = {route: ((STATIC_DIR / name).read_bytes(), mime) for route, name, mime in (
+    static = static_files((
         ("/", "studio.html", "text/html; charset=utf-8"),
         ("/studio.js", "studio.js", "text/javascript; charset=utf-8"),
         ("/studio.css", "studio.css", "text/css; charset=utf-8"),
@@ -448,7 +450,7 @@ def serve(initial="", no_browser=False, *, desktop=False):
         ("/playback.js", "playback.js", "text/javascript; charset=utf-8"),
         ("/timeline.js", "timeline.js", "text/javascript; charset=utf-8"),
         ("/web-ui.css", "web-ui.css", "text/css; charset=utf-8"),
-    )}
+    ))
     static["/export"] = static["/"]
 
     class Handler(LocalHandler):
@@ -460,8 +462,8 @@ def serve(initial="", no_browser=False, *, desktop=False):
             return getattr(handler, callback)(self)
 
         def do_GET(self):
-            if not self.valid_host():
-                return self.send_error(403)
+            if not self.local_only():
+                return
             url = urlsplit(self.path)
             try:
                 if url.path in static:
@@ -483,23 +485,20 @@ def serve(initial="", no_browser=False, *, desktop=False):
                     if target is None or not target.is_file():
                         return self.send_error(404)
                     return self.reply(200, "image/png", target.read_bytes())
-            except (OSError, ValueError, KeyError, TypeError) as exc:
+            except API_ERRORS as exc:
                 return self.send_json(400, {"error": str(exc)})
             self.send_error(404)
 
         def do_POST(self):
-            if not self.valid_host():
-                return self.send_error(403)
+            if not self.local_only():
+                return
             try:
                 if self.path.startswith("/session/"):
                     return self.review("do_POST")
                 if self.headers.get("X-Studio-Key") != studio.token:
                     return self.send_error(403)
-                size = int(self.headers.get("Content-Length", "0"))
                 limit = 2000000 if self.path == "/studio/transcribe" else 65536
-                if not 0 < size <= limit:
-                    raise ValueError("请求大小无效。")
-                data = json.loads(self.rfile.read(size))
+                data = self.read_json(limit)
                 if self.path == "/studio/transcribe":
                     with studio.lock:
                         result = studio.transcribe(data)
@@ -558,11 +557,10 @@ def serve(initial="", no_browser=False, *, desktop=False):
                         return self.send_error(404)
                     state = studio.snapshot()
                 return self.send_json(200, state)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
-                    subprocess.CalledProcessError, OverflowError, ImportError) as exc:
+            except API_ERRORS as exc:
                 return self.send_json(400, {"error": str(exc)})
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with loopback_server(Handler) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
         if sys.stdout is not None:
             print(url, flush=True)

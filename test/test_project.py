@@ -50,12 +50,12 @@ class ProjectHelpersTest(unittest.TestCase):
             doc.write_text(json.dumps(data), encoding="utf-8")
             self.assertTrue(project.set_calibrated(out, True))
             self.assertTrue(project.read_calibrated(out))
-            self.assertEqual(project.read_project(doc)["format_version"], "v1.0")
-            self.assertEqual(midi.read_bytes(), project_midi_bytes(data))
+            self.assertEqual(project.read_project(doc)["format_version"], project.FORMAT_VERSION)
+            self.assertEqual(midi.read_bytes(), project_midi_bytes({**data, "format_version": project.FORMAT_VERSION}))
             self.assertFalse(table.exists())
             self.assertTrue(project.set_calibrated(out, False))
             self.assertEqual(project.read_calibration(out), (False, True))
-            self.assertEqual(project.read_project(doc)["format_version"], "v1.0")
+            self.assertEqual(project.read_project(doc)["format_version"], project.FORMAT_VERSION)
             self.assertEqual(midi.read_bytes(), project_midi_bytes(data))
             self.assertFalse(table.exists())
 
@@ -112,9 +112,9 @@ class ProjectHelpersTest(unittest.TestCase):
                 ]}
         cleaned = project.compact_project(data)
         self.assertEqual(cleaned, {
-            "format_version": "v1.0",
+            "format_version": project.FORMAT_VERSION,
             "calibrated": True, "calibrated_phrases": [2, 5, 6], "timing_edited": True,
-            "original_to_backing_map": [[0., 1.], [1., 2.]], "layout": {"font_size": 60}, "notes": [
+            "original_to_backing_map": [[0., 1.], [1., 2.]], "notes": [
                 {"phrase": 2, "start": 2.},
                 {"phrase": 5, "pitch": 60, "start": 4.},
                 {"phrase": 6, "pitch": 62, "backing_pitch": 65, "beat_start": 10., "start": 6.},

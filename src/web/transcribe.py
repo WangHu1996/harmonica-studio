@@ -8,7 +8,7 @@ from audio.transcribe import Song
 from audio.engine import available
 from .playback import Playback
 from audio.pcm import wav_bytes
-from core import project, store, workflow
+from core import project, render_settings, store
 
 
 def bounds(row, duration):
@@ -98,8 +98,7 @@ class Transcription:
                 raise ValueError("BPM 应在 20 到 320 之间。")
             store.check_midi_generation(self.out, "replace" if req.get("replace") is True else "new")
             data = song.project(draft["phrases"], bpm, req.get("snap", True))
-            data.update(title=project.song_name(self.fields["title"], self.fields["folder"]),
-                        layout=workflow.LAYOUT.copy())
+            data.update(title=project.song_name(self.fields["title"], self.fields["folder"]))
             for key, path in {**self.assets, "background": studio.asset("background")}.items():
                 if path:
                     try:
@@ -110,6 +109,7 @@ class Transcription:
             validate_notes(data)
             store.backup_midi_project(self.out)
             store.save_midi_project(project.notes_path(self.out), project.compact_project(data))
+            render_settings.ensure(self.out)
             if studio.editor:
                 studio.editor.close_recording()
                 studio.editor = None

@@ -4,27 +4,14 @@
 let album = null, recorderBusy = false, nativeSession = null, finishRequested = false;
 let hardware = [], studioAudio, mixPlayer, mixFrame, roomRequest = 0;
 let audioProfile = {};
-const mixFields = [
-  ['voice','口琴',-60,12,.5,'dB'], ['backing','伴奏',-60,12,.5,'dB'],
-  ['wet','混响量',0,100,1,'%'], ['decay','混响时间',.3,5,.1,'s'],
-  ['predelay','预延迟',0,150,1,'ms'], ['fade','交叉淡化',5,100,1,'ms']
-];
-
-const fxFields = [
-  ['level','监听音量',0,100,1,20,'%'], ['low','低频',-12,12,.5,0,'dB'],
-  ['mid','中频',-12,12,.5,0,'dB'], ['high','高频',-12,12,.5,0,'dB'],
-  ['threshold','压缩阈值',-60,0,1,-18,'dB'], ['ratio','压缩比',1,12,.5,1,':1'],
-  ['wet','混响量',0,100,1,12,'%'], ['decay','混响时间',.3,5,.1,1.5,'s']
-];
-
-const insertFields = fxFields.slice(1,6);
-for (const [name,title,min,max,step,,unit] of insertFields) mixFields.push([name,title,min,max,step,unit]);
+// 滑杆字段与纯换算的唯一来源是 frontend/audio-controls.ts（构建为 audio-controls.js）。
+const fxFields = AudioControls.FX_FIELDS;
+const insertFields = AudioControls.INSERT_FIELDS;
+const mixFields = AudioControls.mixFields();
 
 function liveFx() {
-  const fx = Object.fromEntries(fxFields.map(([name])=>[name,el('fx-'+name).valueAsNumber]));
-  fx.level = el('listenInput').checked ? fx.level/100 : 0;
-  fx.wet /= 100;
-  return fx;
+  const raw = Object.fromEntries(fxFields.map(([name])=>[name,el('fx-'+name).valueAsNumber]));
+  return AudioControls.liveParams(raw, el('listenInput').checked);
 }
 
 function recRange() {
@@ -288,7 +275,7 @@ function selectSavedRange(id) {
 }
 
 function dbText(peak) {
-  return peak > 0 ? (20*Math.log10(peak)).toFixed(1)+' dBFS' : '静音';
+  return AudioControls.dbText(peak);
 }
 
 // 声卡按缓冲块推进，状态请求也有抖动。两次回报之间用单调时钟绘制，
@@ -412,17 +399,14 @@ function updateMixValues() {
     mix[name] = value;
     el('value-'+name).textContent = value===-60 && ['voice','backing'].includes(name) ? '静音' : value+' '+unit;
   }
+  const gains = AudioControls.mixGains(mix);
   if (mixPlayer?.native) {
-    const gain = value => value<=-60 ? 0 : 10**(value/20);
-    const voice = gain(mix.voice);
     if (mix.realtime) mixPlayer.native.mix(mix);
-    mixPlayer.native.gains({voice,backing:gain(mix.backing),wet:voice*mix.wet/100});
+    mixPlayer.native.gains(gains);
   } else if (mixPlayer) {
     const at = studioAudio.currentTime;
-    for (const name of ['voice','backing']) {
-      const gain = mix[name]<=-60 ? 0 : 10**(mix[name]/20);
-      mixPlayer[name].gain.setTargetAtTime(gain,at,.012);
-    }
+    mixPlayer.voice.gain.setTargetAtTime(gains.voice,at,.012);
+    mixPlayer.backing.gain.setTargetAtTime(gains.backing,at,.012);
     mixPlayer.wet.gain.setTargetAtTime(mix.wet/100,at,.012);
   }
   return mix;

@@ -43,12 +43,11 @@ def main():
     render.add_argument("--alpha", action="store_true", help="export score_alpha.mov (ProRes 4444 + alpha)")
     render.add_argument("--alpha-preview", action="store_true", help="export score_alpha.webm (VP9 + alpha)")
     render.add_argument("--alpha-png", action="store_true", help="export a PNG sequence with alpha")
-    render.add_argument("--fps", type=int, default=30)
-    render.add_argument("--size", default="1920x1080")
-    render.add_argument("--badge", action="store_true")
+    render.add_argument("--fps", type=int)
+    render.add_argument("--size")
+    render.add_argument("--badge", action="store_true", default=None)
     render.add_argument("--fit", choices=("cover", "contain", "stretch", "blur", "tile",
-                             "铺满（裁切）", "完整（黑边）", "拉伸", "模糊铺底", "平铺"),
-                        default="cover")
+                             "铺满（裁切）", "完整（黑边）", "拉伸", "模糊铺底", "平铺"))
     sheet = cmds.add_parser("jianpu", help="export a printable numbered score (PNG pages)")
     sheet.add_argument("project", type=Path, help="project folder or notes.json")
     sheet.add_argument("--out", type=Path, help="default: next to notes.json")
@@ -57,13 +56,12 @@ def main():
     pre = cmds.add_parser("preview", help="render one frame of the score for a quick style check")
     pre.add_argument("json", type=Path)
     pre.add_argument("--time", type=float, help="seconds (default: one second into the first phrase)")
-    pre.add_argument("--style", choices=tuple(workflow.STYLES), default="默认")
+    pre.add_argument("--style", choices=tuple(workflow.STYLES))
     pre.add_argument("--font-size", type=int)
-    pre.add_argument("--size", default="1920x1080")
-    pre.add_argument("--badge", action="store_true")
+    pre.add_argument("--size")
+    pre.add_argument("--badge", action="store_true", default=None)
     pre.add_argument("--fit", choices=("cover", "contain", "stretch", "blur", "tile",
-                             "铺满（裁切）", "完整（黑边）", "拉伸", "模糊铺底", "平铺"),
-                     default="cover")
+                             "铺满（裁切）", "完整（黑边）", "拉伸", "模糊铺底", "平铺"))
     pre.add_argument("--background", type=Path)
     pre.add_argument("--background-video", type=Path)
     pre.add_argument("--out", type=Path)
@@ -76,19 +74,15 @@ def main():
         return evaluate_folder(args.folder, args.save_profile)
     if args.action == "preview":
         from exports.subtitles import preview as preview_frame
+        from core import render_settings
         data = read_project(args.json)
         data.setdefault("title", args.json.parent.parent.name)
-        layout = dict(workflow.STYLES.get(args.style, {}))
-        if args.font_size:
-            layout["font_size"] = int(args.font_size)
-        if args.badge:
-            layout["badge"] = True
-        layout = layout or None
+        # 预览不改写项目设置：显式参数只对本次生效，其余沿用 render.json。
+        render = render_settings.resolve(render_settings.load(args.json.parent), render_settings.from_args(args))
+        layout = render_settings.subtitle_layout(render)
         ass = args.json.with_name("score.ass")
         body = make_ass(data, 2.4, 160, layout)
-        badge_data = ({**data, "layout": {**(data.get("layout") or {}), "badge": True}}
-                      if args.badge else data)
-        body += badge_event(badge_data, data["duration"] + float(data.get("intro_seconds") or 0))
+        body += badge_event(data, data["duration"] + float(data.get("intro_seconds") or 0), layout)
         ass.write_text(body, encoding="utf-8-sig")
         picture = args.background_video or args.background or workflow.project_media(args.json, data).get("background")
         is_video = args.background_video is not None or (
@@ -96,8 +90,8 @@ def main():
         moment = args.time if args.time is not None else min(n["start"] for n in data["notes"]) + 1.0
         target = args.out or args.json.with_name("样式预览.png")
         preview_frame(ass, target, moment,
-                      None if is_video else picture, picture if is_video else None, args.size,
-                      args.fit)
+                      None if is_video else picture, picture if is_video else None,
+                      render["video"]["size"], render["video"]["fit"])
         print(target.resolve())
         return
     if args.action == "auto":
@@ -112,15 +106,18 @@ def main():
             print(path.resolve())
         return
     # render 只消费已有的时间表，不再分析音频。
-    layout = {k: getattr(args, k) for k in ("font_size", "x", "y", "placement") if getattr(args, k) is not None}
+    # 渲染设置沿用 render.json；显式参数只对本次生效，不写回文件。
+    from core import render_settings
     data = read_project(args.json)
     if args.intro_seconds is not None:
         data["intro_seconds"] = args.intro_seconds
+    render = render_settings.resolve(render_settings.load(args.json.parent), render_settings.from_args(args))
+    layout = render_settings.subtitle_layout(render)
+    size, fps, fit = (render["video"][key] for key in ("size", "fps", "fit"))
     ass = args.output or args.json.with_name("score.ass")
     body = make_ass(data, args.lead, args.fade, layout)
-    if getattr(args, "badge", False):
-        body += badge_event({**data, "layout": {**(data.get("layout") or {}), "badge": True}},
-                            data["duration"] + float(data.get("intro_seconds") or 0))
+    if render["badge"]:
+        body += badge_event(data, data["duration"] + float(data.get("intro_seconds") or 0), layout)
     ass.parent.mkdir(parents=True, exist_ok=True)
     ass.write_text(body, encoding="utf-8-sig")
     print(ass.resolve())
@@ -128,15 +125,15 @@ def main():
     intro = data.get("intro_seconds", 0)
     if args.alpha:
         master = ass.with_name(f"{title} 透明通道.mov")
-        video(ass, None, master, data["duration"], intro=intro, alpha=True, size=args.size, fps=args.fps)
+        video(ass, None, master, data["duration"], intro=intro, alpha=True, size=size, fps=fps)
         print(master.resolve())
     if args.alpha_preview:
         preview = ass.with_name(f"{title} 透明通道.webm")
-        video(ass, None, preview, data["duration"], intro=intro, preview=True, size=args.size, fps=args.fps)
+        video(ass, None, preview, data["duration"], intro=intro, preview=True, size=size, fps=fps)
         print(preview.resolve())
     if args.alpha_png:
         folder = ass.with_name(f"{title} PNG序列")
-        video(ass, None, folder, data["duration"], intro=intro, png=True, size=args.size, fps=args.fps)
+        video(ass, None, folder, data["duration"], intro=intro, png=True, size=size, fps=fps)
         print(folder.resolve())
     if args.video:
         media = workflow.project_media(args.json, data)
@@ -149,7 +146,7 @@ def main():
         video(ass, backing, mp4, data["duration"],
               None if is_video else background, intro,
               background_video=background if is_video else None,
-              size=args.size, fps=args.fps, fit=args.fit)
+              size=size, fps=fps, fit=fit)
         print(mp4.resolve())
 
 

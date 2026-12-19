@@ -302,7 +302,8 @@ def make_ass(data, lead, fade, layout=None):
         raise ValueError("Last note ends after the backing track.")
     # 行调度共用；所有音符都交给 compact_ass 排版。
     schedule = list(row_schedule(groups, total, lead, fade))
-    settings = {**data.get("layout", {}), **(layout or {}), "beat_seconds": data.get("beat_seconds", .5)}
+    # layout 由调用方传入（来自 core.render_settings.resolve 的结果），不再从 notes.json 读取。
+    settings = {**(layout or {}), "beat_seconds": data.get("beat_seconds", .5)}
     return compact_ass(groups, schedule, data, settings)
 
 
@@ -366,10 +367,9 @@ def preview(ass, output, time, background=None, background_video=None, size="192
         (Path(work) / "preview.png").replace(output)
 
 
-def badge_event(data, end_seconds):
-    """常驻角标：♩=BPM · 1=调。由 layout.badge 控制，默认关闭。"""
-    layout = data.get("layout") or {}
-    if not layout.get("badge"):
+def badge_event(data, end_seconds, layout=None):
+    """常驻角标：♩=BPM · 1=调。只有 layout['badge'] 为真时才生成（设置来自 render.json）。"""
+    if not (layout or {}).get("badge"):
         return ""
     beat = data.get("beat_seconds")
     bpm = 60 / float(beat) if beat else 0

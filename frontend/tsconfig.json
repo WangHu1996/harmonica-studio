@@ -8,5 +8,5 @@
     "newLine": "lf",
     "outDir": "../src/web/static"
   },
-  "files": ["timeline.ts", "playback.ts"]
+  "files": ["timeline.ts", "playback.ts", "audio-controls.ts", "score-format.ts", "practice-rules.ts", "template-store.ts", "review-geometry.ts"]
 }
