@@ -56,7 +56,7 @@ def download(url, expected, target):
     for attempt in range(3):
         checksum = sha256()
         try:
-            request = Request(url, headers={"User-Agent": "harmonica-workflow FFmpeg packager"})
+            request = Request(url, headers={"User-Agent": "harmonica-studio FFmpeg packager"})
             with urlopen(request, timeout=30) as origin, target.open("wb") as stream:
                 for block in iter(lambda: origin.read(1024 * 1024), b""):
                     checksum.update(block)
@@ -75,7 +75,7 @@ def download_in_parts(url, expected, target, size):
     def receive(offset):
         end = min(offset + chunk_size, size) - 1
         request = Request(f"{url}?download=range-{offset}-{end}", headers={
-            "User-Agent": "harmonica-workflow FFmpeg packager",
+            "User-Agent": "harmonica-studio FFmpeg packager",
             "Range": f"bytes={offset}-{end}",
             "Accept-Encoding": "identity",
         })

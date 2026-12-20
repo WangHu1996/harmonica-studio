@@ -26,7 +26,7 @@ el('projectView').hidden = onExport;
 el('exportView').hidden = !onExport;
 if (onExport) el('exportBackground').append(el('backgroundLabel'), el('backgroundPath'));
 el(onExport ? 'exportTab' : 'projectTab').setAttribute('aria-current', 'page');
-document.title = `口琴动态谱 · ${onExport ? '导出' : '工程'}`;
+document.title = `口琴工作台 · Harmonica Studio · ${onExport ? '导出' : '工程'}`;
 
 async function request(route, body) {
   const options = body === undefined ? {} : {

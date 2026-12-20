@@ -6,7 +6,7 @@
 
 文件写入时先列格式版本、歌名和校准状态，接着列时长、节拍、移调和 MIDI 音色，再列素材路径、时间轴与音轨对齐参数，最后列手工编辑标记、生成签名及 `notes`。可选字段缺失时直接跳过。
 
-完整示例见 [《萨拉班德》的 notes.json](demo/sarabande/out/notes.json)。
+完整示例见 [《萨拉班德》的 notes.json](../demo/sarabande/out/notes.json)。
 
 ## 工程和素材
 

@@ -20,7 +20,9 @@ API_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeErr
 
 def static_files(entries):
     """Load (route, filename, mime) entries into {route: (bytes, mime)}."""
-    return {route: ((STATIC_DIR / name).read_bytes(), mime) for route, name, mime in entries}
+    files = {route: ((STATIC_DIR / name).read_bytes(), mime) for route, name, mime in entries}
+    files["/harmonica.ico"] = ((STATIC_DIR / "harmonica.ico").read_bytes(), "image/x-icon")
+    return files
 
 
 def loopback_server(handler):

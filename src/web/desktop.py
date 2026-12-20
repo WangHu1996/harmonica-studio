@@ -1,6 +1,7 @@
 """用 Windows WebView2 承载本地工作台，窗口关闭时一并停止本地服务。"""
 
 import json
+from pathlib import Path
 import sys
 import threading
 
@@ -22,7 +23,7 @@ def show_window(server, studio, url):
         return False
 
     webview.settings["ALLOW_DOWNLOADS"] = True
-    window = webview.create_window("口琴动态谱", url, width=1160, height=820, min_size=(640, 480))
+    window = webview.create_window("口琴工作台 · Harmonica Studio", url, width=1160, height=820, min_size=(640, 480))
     service = threading.Thread(target=server.serve_forever, name="studio-http", daemon=True)
     server_stopped = threading.Event()
     closing = threading.Lock()
@@ -65,7 +66,8 @@ def show_window(server, studio, url):
     window.events.closing += on_closing
     service.start()
     try:
-        webview.start(close_after_service, gui="edgechromium")
+        icon = Path(__file__).parent / "static" / "harmonica.ico"
+        webview.start(close_after_service, gui="edgechromium", icon=str(icon))
     except (OSError, RuntimeError, webview.WebViewException) as exc:
         if window.events.shown.is_set():
             raise

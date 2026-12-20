@@ -8,3 +8,4 @@ __pycache__
 /src/audio/_harmonica_native*.so
 /vendor/ffmpeg/*.zip
 /vendor/ffmpeg/.build-*/
+/口琴工作台.lnk

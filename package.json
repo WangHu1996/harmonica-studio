@@ -1,5 +1,5 @@
 {
-  "name": "harmonica-workbench",
+  "name": "harmonica-studio",
   "private": true,
   "scripts": {
     "build": "tsc -p frontend",
