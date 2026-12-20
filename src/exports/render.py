@@ -196,21 +196,60 @@ def still_layer(spec, time, **kwargs):
     return background_layer(spec, **kwargs)
 
 
-def video_filter(layer: Layer, spec: RenderSpec, span=None) -> str:
-    """成片的视频滤镜：统一帧率 → 基础图层滤镜 → 最后烧录 ASS（简谱永远在最上层）。"""
+@dataclass(frozen=True)
+class Overlay:
+    """成片坐标中的图片或循环视频。列表顺序由底到顶，位置以输出像素计。"""
+    path: Path
+    x: int = 0
+    y: int = 0
+    video: bool = False
+    opacity: float = 1.
+
+    def __post_init__(self):
+        if not 0 <= self.opacity <= 1 or not all(type(i) is int for i in (self.x, self.y)):
+            raise ValueError("无效的图层位置或透明度")
+
+
+def _frame_chain(spec, span, moving):
+    """所有活动图层从同一绝对帧裁切，静态层可直接跳过前段。"""
     parts = [f"setpts=PTS-STARTPTS,fps={spec.fps}"]
     if span:
         # 视频循环与成片使用同一解码序列，先丢弃区间外的帧再做缩放和绘制。
         # 静态图与纯色直接设置绝对时间，不需要解码起点之前的帧。
-        first = span.first if layer.name == "background-video" else 0
+        first = span.first if moving else 0
         parts.append(f"trim=start_frame={first}:end_frame={first+span.stop-span.first}")
         parts.append(f"setpts=PTS-STARTPTS+{span.first}")
-    if layer.filter:
-        parts.append(layer.filter)
-    parts.append(ASS_FILTER)
-    if span:
-        parts.append("setpts=PTS-STARTPTS")
     return ",".join(parts)
+
+
+def _base_chain(layer, spec, span):
+    chain = _frame_chain(spec, span, layer.name == "background-video")
+    return chain + ("," + layer.filter if layer.filter else "")
+
+
+def _finish(span):
+    # ASS 在绝对成片时间上绘制。最后才把样片的第一帧归零。
+    return ASS_FILTER + (",setpts=PTS-STARTPTS" if span else "")
+
+
+def video_filter(layer: Layer, spec: RenderSpec, span=None) -> str:
+    return _base_chain(layer, spec, span) + "," + _finish(span)
+
+
+def _composition(layer, spec, span, overlays):
+    """静帧、片段、整片共享输入顺序与合成图。输入路径只作参数，不拼入表达式。"""
+    inputs = list(layer.inputs)
+    if not overlays:
+        return inputs, ["-map", "0:v:0", "-vf", video_filter(layer, spec, span)]
+    graph = ["[0:v]" + _base_chain(layer, spec, span) + "[scene0]"]
+    for i, item in enumerate(overlays, 1):
+        inputs.extend(["-stream_loop", "-1"] if item.video else ["-loop", "1", "-framerate", str(spec.fps)])
+        inputs.extend(["-i", str(Path(item.path).resolve())])
+        chain = _frame_chain(spec, span, item.video)
+        graph.append(f"[{i}:v]{chain},format=rgba,colorchannelmixer=aa={item.opacity}[element{i}]")
+        graph.append(f"[scene{i-1}][element{i}]overlay=x={item.x}:y={item.y}:shortest=1[scene{i}]")
+    graph.append(f"[scene{len(overlays)}]" + _finish(span) + "[picture]")
+    return inputs, ["-filter_complex", ";".join(graph), "-map", "[picture]"]
 
 
 def audio_filter(spec: RenderSpec, span=None) -> str:
@@ -234,11 +273,12 @@ def decode_audio(backing, work, cancel=None, until=None):
                    0, None, work, cancel)
 
 
-def opaque_command(work, spec: RenderSpec, *, background=None, background_video=None, span=None) -> list:
+def opaque_command(work, spec: RenderSpec, *, background=None, background_video=None, span=None, overlays=()) -> list:
     """成片（背景/简谱/音频）的 ffmpeg 命令。cwd=work，backing.wav 由 decode_audio 生成。"""
     layer = background_layer(spec, background=background, background_video=background_video, work=work)
-    return [ffmpeg(), "-v", "error", "-nostdin", "-y", *layer.inputs, "-i", "backing.wav",
-            "-map", "0:v:0", "-map", "1:a:0", "-vf", video_filter(layer, spec, span),
+    inputs, picture = _composition(layer, spec, span, overlays)
+    return [ffmpeg(), "-v", "error", "-nostdin", "-y", *inputs, "-i", "backing.wav",
+            *picture, "-map", f"{1+len(overlays)}:a:0",
             "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
             "-af", audio_filter(spec, span), "-c:a", "aac", "-b:a", "256k",
             "-t", f"{((span.stop-span.first) if span else spec.frames) / spec.fps:.9f}", "-movflags", "+faststart", "complete.mp4"]
@@ -264,12 +304,12 @@ def score_channel_command(work, spec: RenderSpec, *, png=False, preview=False) -
     return common + [*encoder, "-an", "-frames:v", str(spec.frames), target]
 
 
-def still_command(work, spec: RenderSpec, *, time, background=None, background_video=None) -> list:
+def still_command(work, spec: RenderSpec, *, time, background=None, background_video=None, overlays=()) -> list:
     """单帧预览的 ffmpeg 命令，输出 work/preview.png。"""
     layer = still_layer(spec, time, background=background, background_video=background_video, work=work)
     if not math.isfinite(time) or time < 0:
         raise ValueError("预览位置无效")
     first = math.floor(time*spec.fps+1e-8)
-    chain = video_filter(layer, spec, FrameRange(first,first+1))
-    return [ffmpeg(), "-v", "error", "-nostdin", "-y", *layer.inputs, "-map", "0:v:0", "-vf", chain,
+    inputs, picture = _composition(layer, spec, FrameRange(first,first+1), overlays)
+    return [ffmpeg(), "-v", "error", "-nostdin", "-y", *inputs, *picture,
             "-frames:v", "1", "preview.png"]

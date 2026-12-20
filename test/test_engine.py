@@ -13,6 +13,23 @@ from web.local_web import STATIC_DIR
 from web.playback import Playback
 
 
+class PracticeTempoTests(unittest.TestCase):
+    def test_keyboard_reference_preserves_pitch_and_schedule(self):
+        player = Playback(10)
+        for value in (.49, .665, 1.01, float("nan")):
+            with self.assertRaises(ValueError):
+                player.prepare(dict(scene="reference",start=0,end=1,speed=value))
+        with patch.object(player, "source", return_value=np.zeros(2000)) as source:
+            tracks, seconds = player.prepare(dict(scene="reference",start=0,end=.73,
+                offset=1.46,speed=.73,layer="backing",program=-1,
+                notes=[dict(start=0,end=.73,pitch=69)]))
+            source.assert_called_once_with(73)
+            self.assertAlmostEqual(seconds,1.)
+            self.assertAlmostEqual(tracks["backing"].offset,2.)
+            self.assertEqual(tracks["backing"].speed,1.)
+            self.assertEqual(np.argmax(abs(np.fft.rfft(tracks["midi"].samples))),440)
+
+
 class SimulatedDevice:
     latency = 0.
     active = False

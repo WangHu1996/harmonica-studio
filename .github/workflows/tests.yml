@@ -48,5 +48,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
-      - run: git diff --exit-code -- src/web/static/timeline.js src/web/static/playback.js src/web/static/audio-controls.js src/web/static/score-format.js src/web/static/practice-rules.js src/web/static/template-store.js src/web/static/review-geometry.js
+      - run: git diff --exit-code -- src/web/static/timeline.js src/web/static/playback.js src/web/static/audio-controls.js src/web/static/score-format.js src/web/static/practice-rules.js src/web/static/practice-session.js src/web/static/template-store.js src/web/static/review-geometry.js
       - run: npm run bench

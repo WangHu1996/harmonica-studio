@@ -9,3 +9,6 @@ __pycache__
 /vendor/ffmpeg/*.zip
 /vendor/ffmpeg/.build-*/
 /口琴工作台.lnk
+
+# 本机练习历史和麦克风音频
+practice-history.sqlite3*

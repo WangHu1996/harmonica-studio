@@ -324,7 +324,7 @@ def _stage_ass(ass, work):
 
 def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
           preview=False, background_video=None, png=False, size="1920x1080", fps=30,
-          fit="cover", progress=None, clip=None, cancel=None):
+          fit="cover", progress=None, clip=None, cancel=None, overlays=()):
     """Burn the score. alpha/preview renders a transparent score-only channel; otherwise an opaque MP4."""
     output = output.resolve()
     spec = RenderSpec.from_args(size=size, fps=fps, duration=duration, intro=intro, fit=fit)
@@ -349,7 +349,7 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
         until = max(.1, span.stop/spec.fps - intro + .1) if span else None
         decode_audio(backing, work, cancel, until)
         _run_with_progress(opaque_command(work, spec, background=background,
-                                          background_video=background_video, span=span),
+                                          background_video=background_video, span=span, overlays=overlays),
                            (span.stop-span.first)/spec.fps if span else duration+intro, progress, work, cancel)
         if cancel is not None and cancel.is_set():
             raise Cancelled("预览已取消")
@@ -358,14 +358,14 @@ def video(ass, backing, output, duration, background=None, intro=0, alpha=False,
 
 
 def preview(ass, output, time, background=None, background_video=None, size="1920x1080",
-            fit="cover", fps=30, cancel=None):
+            fit="cover", fps=30, cancel=None, overlays=()):
     """Render one frame of the score for a quick look at the current style."""
     output = output.resolve()
     spec = RenderSpec.from_args(size=size, fps=fps, duration=0., intro=0., fit=fit)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         _stage_ass(ass, work)
         _run_with_progress(still_command(work, spec, time=time, background=background,
-                                     background_video=background_video),
+                                     background_video=background_video, overlays=overlays),
                        0, None, work, cancel)
         if cancel is not None and cancel.is_set():
             raise Cancelled("预览已取消")

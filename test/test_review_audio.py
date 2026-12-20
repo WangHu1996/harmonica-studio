@@ -22,7 +22,7 @@ class ReviewAudioTests(unittest.TestCase):
         from audio.review_audio import practice_backing
 
         samples = np.sin(2*np.pi*440*np.arange(RATE*3)/RATE)
-        for speed in (.5, .75):
+        for speed in (.5, .73, .75, .99):
             with self.subTest(speed=speed), patch("audio.review_audio.decode", return_value=samples):
                 wav = practice_backing(Path("伴奏.wav"), speed)
                 with wave.open(io.BytesIO(wav)) as stream:

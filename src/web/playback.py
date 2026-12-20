@@ -11,7 +11,7 @@ import soundfile as sf
 from audio import engine, voices
 from audio.pcm import ANALYSIS_RATE, MIX_RATE, stereo
 from audio.recording import mix_gains, mix_tracks, settings, insert_settings
-from audio.review_audio import practice_backing
+from audio.review_audio import practice_backing, practice_percent
 from .local_web import STATIC_DIR
 from .recordings import device_preferences, bounded, audio_config
 
@@ -56,8 +56,12 @@ class Playback:
         if name not in self.cache:
             if self.wave is not None:
                 return self.wave
-            if name in ("slow50", "slow75"):
-                raw = practice_backing(self.recordings.backing, int(name[-2:])/100)
+            if isinstance(name, int):
+                # 只保留最近一个拉伸版本，避免连续调速堆积整首 PCM。
+                raw = practice_backing(self.recordings.backing, name/100)
+                for old in list(self.cache):
+                    if isinstance(old, int):
+                        del self.cache[old]
             else:
                 sources = self.audio()[0]
                 raw = sources["/original" if name == "original" and "/original" in sources else "/soundtrack"]
@@ -77,7 +81,10 @@ class Playback:
         start = bounded(req["start"], -12, self.duration+3)
         end = bounded(req["end"], start+.001, self.duration+3)
         speed = float(req.get("speed", 1))
-        if speed not in (.5, .75, 1.):
+        practice = scene in ("reference", "keyboard", "microphone", "practice_take")
+        if practice:
+            percent = practice_percent(speed)
+        elif speed not in (.5, .75, 1.) or (scene == "take" and speed != 1):
             raise ValueError("无效的试听速度")
         seconds = (end-start)/speed
         tracks = {}
@@ -93,8 +100,10 @@ class Playback:
             offset = start + bounded(req.get("offset", 0), -self.duration-30, self.duration+30)
             if scene == "take":
                 name, rate = "master", MIX_RATE
-            elif scene in ("reference", "microphone", "practice_take") and req.get("preserve") and speed != 1:
-                name, factor, offset = "slow"+str(round(speed*100)), 1, offset/speed
+            elif practice and speed != 1:
+                if layer != "backing":
+                    raise ValueError("慢练仅支持伴奏音轨")
+                name, factor, offset = percent, 1, offset/speed
             tracks[layer] = engine.Track(self.source(name), gain(layer), rate, offset, factor)
         if scene == "practice_take":
             take = self.recordings.practice_audio(req["temporary"])
@@ -106,7 +115,7 @@ class Playback:
             tracks["voice"] = engine.Track(samples, 1., rate)
         if req.get("notes"):
             samples = voices.melody(req["notes"], start, seconds, speed, int(req.get("program", -1)),
-                                    STATIC_DIR / "midi_tones", preserve=req.get("preserve"), plain=scene=="transcribe")
+                                    STATIC_DIR / "midi_tones", preserve=practice or req.get("preserve"), plain=scene=="transcribe")
             tracks["midi"] = engine.Track(samples, gain("midi"))
         if scene in ("keyboard", "microphone"):
             # 倒数三拍，之后伴奏与输入按同一声卡时钟推进。
@@ -143,7 +152,7 @@ class Playback:
             device = audio_config(req["device"]) if req["scene"]=="microphone" else None
             keyboard = None
             if req["scene"]=="keyboard":
-                keyboard = voices.keyboard(int(req["program"]), STATIC_DIR / "midi_tones", float(req["speed"]))
+                keyboard = voices.keyboard(int(req["program"]), STATIC_DIR / "midi_tones", 1.)
             fx = insert_settings(settings(req["mix"])) if req["scene"]=="mix" else req.get("fx") if device else None
             if device:
                 rate = device["rate"]

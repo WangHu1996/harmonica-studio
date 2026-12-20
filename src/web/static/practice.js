@@ -3,6 +3,7 @@
 const el = id => document.getElementById(id);
 const canvas = el('fallingNotes');
 const keys = [];
+const sessionHistory = new PracticeSession.History();
 const tones = new Map(), attempts = new Map();
 // 练习评分规则（时间窗、得分、等级、键位）见 frontend/practice-rules.ts → practice-rules.js。
 const {keyLetters, keyColors, timingGrades, headWindows, tailWindows, headWeight,
@@ -36,7 +37,7 @@ function updateMode() {
   const mic = micMode();
   for (const id of ['keys','keyHud','keyHelp','keyCounts']) el(id).hidden = mic;
   el('micHelp').hidden = el('micHud').hidden = !mic;
-  el('octaveControl').hidden = !mic;
+  el('laneGuide').hidden = el('octaveControl').hidden = !mic;
   el('begin').textContent = mic ? '开始录音练习' : '开始练习';
   el('replay').textContent = mic ? '回放录音' : '回放我的演奏';
   canvas.setAttribute('aria-label', mic ? '横向口琴简谱与实际吹奏' : '落块练习区，从左到右为 D F G H J K');
@@ -81,57 +82,44 @@ function clearJudgements() {
   }
 }
 
-function feedback(run, kind, grade, key, detail) {
-  const display = el(`${kind}Judgement`);
-  display.getAnimations().forEach(animation => animation.cancel());
-  display.dataset.judgement = grade;
-  display.firstElementChild.textContent = (kind === 'tail' ? '收音 ' : '') + grade.toUpperCase();
-  display.lastElementChild.textContent = detail;
-  display.hidden = false;
-  const entry = reducedMotion.matches ? {opacity: 1} : {opacity: .55, transform: 'scale(1.12)'};
-  const animation = display.animate([entry, {opacity: 1, offset: .17}, {opacity: 1, offset: .68}, {opacity: 0}],
-    {duration: kind === 'head' ? 700 : 540});
-  animation.onfinish = () => { display.hidden = true; };
-  run.grading.flashes[key-1] = {color: judgementColors[grade], until: performance.now()+280};
-}
-
 function timingDetail(delta) {
   return PracticeRules.timingDetail(delta);
 }
 
-function judgeHead(run, index, grade, detail) {
+function judgeHead(run, index, grade, detail, time) {
   const grading = run.grading;
   PracticeRules.applyHead(grading, run.notes, index, grade);
-  feedback(run, 'head', grade, run.notes[index].key, detail);
+  run.journal.emit(time, {kind:'head', index, grade, detail, key:run.notes[index].key});
   renderLiveScore(grading);
 }
 
 function missOverdueHeads(run, time) {
   for (const index of PracticeRules.overdueHeads(run.grading, run.notes, time, run.speed))
-    judgeHead(run, index, 'Miss', '漏按');
+    judgeHead(run, index, 'Miss', '漏按', time);
 }
 
-function judgeTail(run, held, grade, detail) {
+function judgeTail(run, held, grade, detail, time) {
   held.tailJudged = true;
+  run.journal.emit(time, {kind:"tail", index:held.played.hit, grade, detail, key:held.played.key});
   PracticeRules.applyTail(run.grading, grade);
-  feedback(run, 'tail', grade, held.played.key, detail);
   renderLiveScore(run.grading);
 }
 
 function controls() {
   const locked = loading || !!game || recorderBusy || !!mixPlayer, ready = !!chart;
-  refreshRecordingControls(locked);
+  PracticeArchive.controls(locked || !ready);
+  refreshRecordingControls(locked || PracticeArchive.busy);
   el('micOctave').disabled = locked || !ready;
-  for (const id of ['begin', 'reference', 'speed', 'phrase', 'lastPhrase', 'midiProgram','inputMode']) el(id).disabled = locked || !ready;
+  for (const id of ['begin', 'reference', 'speed', 'phrase', 'lastPhrase', 'midiProgram','inputMode']) el(id).disabled = locked || PracticeArchive.busy || !ready;
   el('backing').disabled = locked || !ready || !score.has_backing;
   el('backingVolume').disabled = !ready || !score.has_backing || !el('backing').checked;
   const replaying = micMode() && game?.mode === 'replay';
   const canReplay = (!locked || replaying) && !!attempt()?.notes.length;
   el('replay').disabled = !canReplay;
-  el('wholeSong').disabled = locked || !ready;
+  el('wholeSong').disabled = locked || PracticeArchive.busy || !ready;
   el('lastTakeRange').hidden = !micMode() || !recording || !!attempt();
   el('lastTakeRange').disabled = locked;
-  for (const button of el('rangeTrack').children) button.disabled = locked || !ready;
+  for (const button of el('rangeTrack').children) button.disabled = locked || PracticeArchive.busy || !ready;
   if (micMode()) {
     el('replay').textContent = replaying ? '暂停回放' : '回放录音';
     el('replayAll').disabled = el('replaySeek').disabled = !canReplay;
@@ -165,6 +153,8 @@ function chooseRange(wantedEnd = el('lastPhrase').value) {
     chart = null;
     el('reviewTab').href = './';
   }
+  PracticeArchive.reset();
+  PracticeArchive.render();
   clearJudgements();
   updateVersions();
   renderLiveScore();
@@ -180,12 +170,14 @@ async function loadScore() {
     score = null;
     recording = null;
     attempts.clear();
+    sessionHistory.clear();
     el('phrase').replaceChildren();
     chooseRange();
     throw Error(fresh.error);
   }
   if (score?.revision !== fresh.revision) {
     attempts.clear();
+    sessionHistory.clear();
     recording = null;
     const selection = new URLSearchParams(location.hash.slice(1));
     const wanted = selection.get('phrase');
@@ -196,6 +188,7 @@ async function loadScore() {
     }
     score = fresh;
     NativeAudio.setup(fresh.native_audio,fresh.token);
+    PracticeArchive.refresh();
     album = null;
     backingBuffers.clear();
     updateBackingVolume();
@@ -232,7 +225,10 @@ async function loadBacking(speed) {
     await ensureStudioAudio();
     return studioBacking();
   }
-  const path = micMode() && speed !== 1 ? 'soundtrack-'+speed*100 : 'soundtrack';
+  const path = PracticeSession.backingPath(speed);
+  for (const key of backingBuffers.keys()) {
+    if (key.startsWith('soundtrack-') && key !== path) backingBuffers.delete(key);
+  }
   if (!backingBuffers.has(path)) {
     const pending = fetch(path).then(async response => {
       if (!response.ok) throw Error('无法读取伴奏音轨。');
@@ -246,12 +242,12 @@ async function loadBacking(speed) {
 function startBacking(run, buffer) {
   // 伴奏使用校准工程中的绝对时间。乐句音符则以首音为零，两者共享同一个播放时钟。
   const offset = Math.max(0, run.chart.start + (run.from ?? Math.min(0, run.notes[0].start)));
-  const stretch = micMode() ? run.speed : 1;
+  const stretch = run.speed;
   const end = Math.min(buffer.duration*stretch, run.chart.start + run.end);
   if (end <= offset) return;
   const track = audio.createBufferSource();
   track.buffer = buffer;
-  track.playbackRate.value = run.speed/stretch;
+  // 伴奏已经离线保调变速，声卡始终按原采样率播放。
   track.connect(backingGain);
   track.start(run.start + (offset-run.chart.start)/run.speed, offset/stretch, (end-offset)/stretch);
   run.nodes.push(track);
@@ -275,7 +271,42 @@ function clickAt(time, strong) {
   return oscillator;
 }
 
-async function start(mode, from, until) {
+// 历史只读回放。使用独立快照，不覆盖最近一次可转正式版本的临时录音。
+async function startArchive(item, from) {
+  const {session, targets, end} = item, speed = session.speed;
+  const mic = session.input === 'microphone';
+  const tone = score.midi_tones.find(t=>t.program===item.program) ?? score.midi_tones[0];
+  const [sample,backing] = await Promise.all([
+    mic || tone.synth ? null : bank(tone.program),
+    el('backing').checked && session.revision===score.revision ? loadBacking(speed) : null
+  ]);
+  const begin = from===0 && !mic ? Math.min(0,item.notes[0]?.start ?? 0) : from;
+  const run = game = {mode:'archive', archive:item, speed, notes:targets, from:begin, end,
+    chart:{start:session.origin}, start:audio.currentTime+.08-begin/speed,
+    deadline:end+.05*speed, nodes:[], held:new Map(), flashes:[], offset:item.offset};
+  clearJudgements();
+  if (backing) startBacking(run,backing);
+  if (mic && item.buffer) {
+    const source = audio.createBufferSource();
+    source.buffer=item.buffer;
+    source.connect(output);
+    source.start(run.start+begin/speed,begin/speed);
+    run.nodes.push(source);
+  } else if (!mic) {
+    run.replayEvents=session.events;
+    run.replayCursor=begin;
+    for (const n of item.notes) {
+      if (n.end<=begin) continue;
+      const t = Math.max(n.start,begin);
+      const voice=startMidiVoice(audio,output,tone,sample,n.pitch,run.start+t/speed,(n.end-t)/speed,(t-n.start)/speed);
+      if (voice) run.nodes.push(...voice.sources);
+    }
+  }
+  run.frame=requestAnimationFrame(step);
+}
+
+async function start(mode, from, until, archive) {
+  if (PracticeArchive.busy && !archive) return;
   if (game || loading || !chart || recorderBusy || mixPlayer) return;
   stopRecovery();
   loading = true;
@@ -291,6 +322,12 @@ async function start(mode, from, until) {
       backingGain.connect(output);
       updateBackingVolume();
     }
+    if (archive) {
+      await audio.resume();
+      await startArchive(archive,from);
+      return;
+    }
+    PracticeArchive.reset();
     await Promise.all([audio.resume(), loadScore()]);
     const last = attempt();
     if (mode === 'replay' && !last?.notes.length) {
@@ -298,12 +335,12 @@ async function start(mode, from, until) {
       return;
     }
     const tone = score.midi_tones.find(tone => tone.program === Number(el('midiProgram').value));
-    const speed = mode === 'replay' ? last.speed : Number(el('speed').value);
+    const speed = mode === 'replay' ? last.speed : PracticeSession.speedOf(el('speed').valueAsNumber);
     const notes = mode === 'replay' ? last.notes : chart.notes;
     const practicing = mode === 'practice' || mode === 'record';
     const lead = practicing ? 3*score.beat : Math.max(0, -notes[0].start);
     const end = mode === 'replay' && micMode() ? until ?? last.end : Math.max(chart.end, duration(notes));
-    const offset = micMode() ? last?.micGrade.offset ?? micOffset(notes) : 0;
+    const offset = micMode() ? (mode==="replay" ? last.micGrade.offset : micOffset(notes)) : 0;
     // 练习倒数、键盘和采集共用声卡时钟。浏览器后端保留原练习逻辑。
     let native = null;
     const temporary = mode==='replay' && micMode() && !last.saved && last.temporary;
@@ -315,7 +352,7 @@ async function start(mode, from, until) {
       native = await NativeAudio.play({
         scene:device?'microphone':'keyboard',start:-lead,end:finish,speed,offset:chart.start,
         layer:el('backing').checked?'backing':'off',gains:{backing:Number(el('backingVolume').value)/100},
-        program:tone.program,preserve:!!device,beat:score.beat,device,delay,fx:device?liveFx():null
+        program:tone.program,beat:score.beat,device,delay,fx:device?liveFx():null
       },(finish+lead)/speed);
       if (native) from = -lead;
     } else if (saved || temporary || mode==='reference' || (mode==='replay' && !micMode())) {
@@ -323,7 +360,7 @@ async function start(mode, from, until) {
       native = await NativeAudio.play({
         scene:temporary?'practice_take':saved?'take':'reference',temporary,start:begin,end,speed,offset:chart.start,
         layer:el('backing').checked?'backing':'off',gains:{backing:Number(el('backingVolume').value)/100},
-        program:tone.program,preserve:micMode(),revision:score.revision,...recRange(),take:last?.saved,
+        program:tone.program,revision:score.revision,...recRange(),take:last?.saved,
         notes:saved || temporary ? [] : notes.map(n=>({start:n.start,end:n.end,pitch:micMode()?n.written_pitch+offset:n.pitch}))
       },(end-begin)/speed);
       if (native) from = begin;
@@ -343,21 +380,29 @@ async function start(mode, from, until) {
     }
     game = {mode, chart, notes, native, speed, offset, from, start:audio.currentTime+.08+(lead-(from ?? 0))/speed, sample, tone, end,
             deadline:end+(practicing ? .45 : .06)*speed,
-            nodes:[], held:new Map(), recorded:[], frame:null};
+            nodes:[], flashes:[], held:new Map(), recorded:[], frame:null};
     clearJudgements();
+    if (mode === 'replay' && !micMode() && last.session) {
+      game.replayEvents = last.session.events;
+      game.replayCursor = -Infinity;
+    }
     if (native && !practicing) {
       game.frame = requestAnimationFrame(step);
       return;
     }
     if (backing) startBacking(game, backing);
     if (practicing) {
+      game.journal = new PracticeSession.Journal({revision:score.revision, range:chart.key,
+        input:mode === 'record' ? 'microphone' : 'keyboard', speed, origin:chart.start});
       if (native && device) {
         beginNativePractice(game,device.rate);
       } else if (microphone) {
         beginRecording(game, audio, microphone);
       } else {
+        const run = game;
+        run.journal.subscribe(event => showJudgement(run,event));
         game.grading = {heads: Array(notes.length).fill(null), nextMiss: 0,
-          counts: {Perfect: 0, Good: 0, Normal: 0, Miss: 0}, points: 0, extra: 0, combo: 0, maxCombo: 0, flashes: []};
+          counts: {Perfect: 0, Good: 0, Normal: 0, Miss: 0}, points: 0, extra: 0, combo: 0, maxCombo: 0};
         renderLiveScore(game.grading);
       }
       el('results').hidden = true;
@@ -373,7 +418,7 @@ async function start(mode, from, until) {
     } else {
       for (const note of notes) {
         const voice = startMidiVoice(audio, output, tone, sample, micMode() ? note.written_pitch+offset : note.pitch,
-          game.start + note.start/speed, (note.end-note.start)/speed, 0, micMode() ? 1 : speed);
+          game.start + note.start/speed, (note.end-note.start)/speed, 0);
         if (voice) game.nodes.push(...voice.sources);
       }
     }
@@ -396,17 +441,18 @@ function press(key, eventTime) {
   if (!PracticeRules.pressAllowed(time, run.speed, run.deadline)) return;
   missOverdueHeads(run, time);
   const decision = PracticeRules.pressDecision(run.chart.notes, run.grading, key, time, run.speed);
+  run.journal.emit(time, {kind:'press',key,index:decision.hit,pitch:run.notes[decision.target].pitch});
   if (decision.hit >= 0) {
-    judgeHead(run, decision.hit, decision.grade, decision.detail);
+    judgeHead(run, decision.hit, decision.grade, decision.detail, time);
   } else {
     run.grading.extra++;
     run.grading.combo = 0;
-    feedback(run, 'head', 'Miss', key, '多按');
+    run.journal.emit(time, {kind:'head',key,index:-1,grade:'Miss',detail:'多按'});
     renderLiveScore(run.grading);
   }
   const target = run.notes[decision.target];
   const {pitch, label} = target;
-  const voice = run.native ? run.native.key(key,pitch) : startMidiVoice(audio, output, run.tone, run.sample, pitch, audio.currentTime, Infinity, 0, run.speed);
+  const voice = run.native ? run.native.key(key,pitch) : startMidiVoice(audio, output, run.tone, run.sample, pitch, audio.currentTime, Infinity);
   const played = {key, pitch, label, start:time, end:time, hit:decision.hit, hold:decision.hit >= 0 && target.hold};
   run.recorded.push(played);
   run.held.set(key, {played, voice});
@@ -417,12 +463,13 @@ function release(key, eventTime, scoreRelease = true) {
   const run = game, held = run?.held.get(key);
   if (!held) return;
   held.played.end = Math.max(held.played.start, clock(run, eventTime));
+  run.journal.emit(held.played.end, {kind:'release',key,index:held.played.hit,pitch:held.played.pitch});
   held.voice?.release();
   run.held.delete(key);
   keys[key-1].setAttribute('aria-pressed', 'false');
   if (scoreRelease && !held.tailJudged && held.played.hold) {
     const tail = PracticeRules.tailDecision(held.played, run.notes, run.speed);
-    judgeTail(run, held, tail.grade, tail.detail);
+    judgeTail(run, held, tail.grade, tail.detail, held.played.end);
   }
 }
 
@@ -439,12 +486,13 @@ async function stop(completed = false) {
   if (run.mode === 'replay' && micMode()) {
     positionReplay(completed ? run.end : Math.max(run.from ?? 0,clock(run)));
   }
+  if (run.archive) PracticeArchive.stopped(completed ? 0 : clock(run));
   for (const key of run.held.keys()) release(key, undefined, false);
   run.native?.stop();
   cancelAnimationFrame(run.frame);
   run.nodes.forEach(node => node.stop());
   game = null;
-  let recordingStatus;
+  let recordingStatus, toSave;
   if (run.capture) {
     const {microphone, frames, buffer, written} = run.capture;
     microphone.close();
@@ -455,15 +503,27 @@ async function stop(completed = false) {
     if (end > 0) {
       const notes = run.notes.filter(n => n.start < end);
       recording = {key:run.chart.key, first:run.chart.first, last:run.chart.last, buffer, temporary, frames, speed:run.speed, end, notes};
+      recording.session = sessionHistory.add(run.journal);
       scoreTake(recording);
+      toSave = recording;
       recordingStatus = frames.some(frame => frame.pitch != null)
         ? '录音已结束，可回放本次吹奏。' : '未检测到稳定音高，请检查麦克风输入电平。';
     } else if (completed || run.native) {
       recordingStatus = '未收到麦克风数据，请检查系统录音设备。';
     }
   }
+  if (!completed && run.mode === 'practice' && run.recorded.length) {
+    toSave = {notes:run.recorded,speed:run.speed,grading:run.grading,session:sessionHistory.add(run.journal)};
+  }
   if (completed && run.mode === 'practice') {
-    attempts.set(run.chart.key, {notes:run.recorded, speed:run.speed, grading:run.grading});
+    attempts.set(run.chart.key, {notes:run.recorded, speed:run.speed, grading:run.grading, session:sessionHistory.add(run.journal)});
+    toSave = attempts.get(run.chart.key);
+  }
+  if (toSave && el('keepHistory').checked) {
+    loading=true;
+    controls();
+    try { await PracticeArchive.save(run,toSave,completed); }
+    finally {loading=false;}
   }
   if (!completed) clearJudgements();
   renderLiveScore();
@@ -476,12 +536,18 @@ async function stop(completed = false) {
 function step() {
   if (!game) return;
   const time = clock(game);
+  if (game.archive) PracticeArchive.position(time);
+  if (game.replayEvents && time > game.replayCursor) {
+    for (const event of PracticeSession.between(game.replayEvents,game.replayCursor,time))
+      showJudgement(game,event);
+    game.replayCursor = time;
+  }
   if (game.mode === 'practice') {
     missOverdueHeads(game, time);
     for (const held of game.held.values()) {
       if (held.tailJudged || !held.played.hold) continue;
       const delta = (time-game.notes[held.played.hit].end)*1000/game.speed;
-      if (delta > tailWindows.at(-1)) judgeTail(game, held, 'Miss', '松键过晚');
+      if (delta > tailWindows.at(-1)) judgeTail(game, held, 'Miss', '松键过晚', time);
     }
   }
   if (game.native ? game.native.finished : time >= game.deadline) { stop(true); return; }
@@ -491,11 +557,11 @@ function step() {
     const text = time < 0 ? `倒数 ${Math.min(3, Math.ceil(-time/score.beat))}` : prompt;
     if (el('status').textContent !== text) status(text);
   } else {
-    const text = game.mode === 'reference' ? '正在播放基准' : '正在回放我的演奏';
+    const text = game.archive ? '正在回放历史练习' : game.mode === 'reference' ? '正在播放基准' : '正在回放我的演奏';
     if (el('status').textContent !== text) status(text);
   }
   draw();
-  if (game.mode !== 'practice' && game.mode !== 'record') drawComparison();
+  if (!game.archive && game.mode !== 'practice' && game.mode !== 'record') drawComparison();
   game.frame = requestAnimationFrame(step);
 }
 
@@ -511,57 +577,13 @@ function draw() {
   if (nativeSession) return;
   const {paint, width, height} = surface(canvas);
   if (micMode()) {
-    const frames = game?.capture?.frames ?? (game?.mode === 'reference' ? [] : attempt()?.frames ?? []);
+    const frames = game?.archive?.frames ?? game?.capture?.frames ?? (game?.mode === 'reference' ? [] : attempt()?.frames ?? []);
     const offset = game?.capture?.offset ?? game?.offset ?? attempt()?.micGrade.offset ?? micOffset(chart?.notes ?? []);
     const position = game ? clock(game) : attempt() ? replayPosition : 0;
-    drawRecording(paint,width,height,chart?.notes ?? [],position,frames,score?.beat ?? .5,offset);
+    drawRecording(paint,width,height,game?.archive?.targets ?? chart?.notes ?? [],position,frames,game?.archive?.beat ?? score?.beat ?? .5,offset,game?.speed ?? attempt()?.speed ?? 1);
     return;
   }
-  const lane = width/keyLetters.length, line = height-31;
-  const time = game ? clock(game) : -1.25, scale = (line-12)/(2.1*(game?.speed || 1));
-  const flashes = game?.grading?.flashes, now = performance.now();
-  for (let i = 0; i < keyLetters.length; i++) {
-    paint.fillStyle = game?.held.has(i+1) ? '#2c5659' : i%2 ? '#203a44' : '#1b323b';
-    paint.fillRect(i*lane,0,lane,height);
-    paint.fillStyle = '#455f68';
-    paint.fillRect(i*lane,0,i === keyLetters.length/2 ? 3 : 1,height);
-    const flash = flashes?.[i];
-    if (flash?.until > now) {
-      paint.fillStyle = flash.color;
-      paint.globalAlpha = .58*(flash.until-now)/280;
-      paint.fillRect(i*lane+1,line-13,lane-1,height-line+13);
-      paint.globalAlpha = 1;
-    }
-  }
-  paint.save();
-  paint.beginPath(); paint.rect(0,0,width,line+7); paint.clip();
-  const notes = game?.notes ?? chart?.notes ?? [];
-  for (const [i,note] of notes.entries()) {
-    const bottom = line-(note.start-time)*scale;
-    const length = Math.max(3, (note.end-note.start)*scale);
-    // 同轨连打时给两个短块留出间隙，长按的白色尾线仍对应真实松键时间。
-    const next = notes[i+1];
-    const space = next?.key === note.key ? (next.start-note.start)*scale - 3 : Infinity;
-    const height = note.hold ? length : Math.max(2, Math.min(20, length, space));
-    const top = bottom-height;
-    if (bottom < 0 || top > line+7) continue;
-    const x = (note.key-1)*lane+6, blockWidth = Math.max(2,lane-12);
-    const grade = game?.grading?.heads[i];
-    paint.globalAlpha = grade === 'Miss' ? .45 : 1;
-    paint.fillStyle = keyColors[note.key-1];
-    paint.fillRect(x, top, blockWidth, height);
-    if (note.hold) {
-      paint.fillStyle = '#eff5f4';
-      paint.fillRect(x, top, blockWidth, 2);
-    }
-    if (height > 15) {
-      paint.fillStyle = '#112d36'; paint.font = 'bold 13px sans-serif'; paint.textAlign = 'center';
-      paint.fillText(note.label, x+(lane-12)/2, bottom-4, Math.max(1,lane-16));
-    }
-    paint.globalAlpha = 1;
-  }
-  paint.restore();
-  paint.fillStyle = '#f4d47a'; paint.fillRect(0,line,width,2);
+  drawKeys(paint,width,height,game?.notes ?? chart?.notes ?? [],game ? clock(game) : -1.25,game);
 }
 
 function drawComparison() {
@@ -694,6 +716,7 @@ el('backing').onchange = controls;
 el('backingVolume').oninput = updateBackingVolume;
 el('micOctave').onchange = () => {
   if (recording) scoreTake(recording);
+  PracticeArchive.render();
   renderResult();
   draw();
   status(attempt() ? '已按所选八度重新评分。' : '已更新参考音高。');
@@ -706,6 +729,7 @@ el('inputMode').onchange = () => {
 };
 el('begin').onclick = () => start(micMode() ? 'record' : 'practice');
 el('reference').onclick = () => start('reference');
+PracticeArchive.bind(controls);
 bindTimelines();
 bindRecorder();
 el('lastTakeRange').onclick = () => {

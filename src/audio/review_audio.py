@@ -45,8 +45,16 @@ def _warp(samples, source, target):
     return origin / RATE, result[:length]
 
 
+def practice_percent(speed):
+    """练习倍率以整数百分比作为缓存键，拒绝非有限值和隐式舍入。"""
+    if not math.isfinite(speed) or not .5 <= speed <= 1 or abs(speed*100-round(speed*100)) > 1e-8:
+        raise ValueError("练习速度应为 50% 至 100% 的整数百分比")
+    return round(speed*100)
+
+
 def practice_backing(path, speed):
     """口琴慢练时拉长伴奏，保留原调，便于按同一张谱吹奏。"""
+    practice_percent(speed)
     samples = decode(path)
     source = np.array([0., len(samples) / RATE])
     _, stretched = _warp(samples, source, source/speed)

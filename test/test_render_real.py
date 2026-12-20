@@ -40,6 +40,24 @@ class RenderReal(unittest.TestCase):
         self.options = dict(size="320x180",fps=25)
         self.out = self.root/"测试.mp4"
 
+    def test_composition_order_and_absolute_time(self):
+        from exports.render import Overlay
+        movie, badge = self.root/"循环.mp4", self.root/"角标.png"
+        run("-f","lavfi","-i","testsrc2=size=160x90:rate=25:duration=0.4",movie)
+        Image.new("RGBA",(32,32),"red").save(badge)
+        opts = dict(self.options, overlays=(Overlay(movie,video=True), Overlay(badge,8,8)))
+        subtitles.video(self.ass,self.audio,self.out,1.,intro=.2,**opts)
+        full = frames(self.out)
+        self.assertGreater(full[21,16,16,0],230)
+        self.assertLess(full[21,16,16,1],25)
+        still = self.root/"frame.png"
+        subtitles.preview(self.ass,still,.85,**opts)
+        with Image.open(still) as image:
+            self.assertLess(abs(np.asarray(image,dtype=float)-full[21]).mean(),5)
+        subtitles.video(self.ass,self.audio,self.out,1.,intro=.2,clip=(.85,5),**opts)
+        self.assertLess(abs(frames(self.out).astype(float)-full[21:]).mean(),5)
+        self.assertTrue(run("-i",self.out,"-vn","-f","f32le","-"))
+
     def test_loop_still_and_segment_match_full(self):
         bg = self.root/"loop.mp4"
         run("-f","lavfi","-i","testsrc2=size=320x180:rate=20:duration=0.4",bg)

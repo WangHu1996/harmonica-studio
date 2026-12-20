@@ -257,6 +257,7 @@ def practice_score(data):
 
 
 def build_handler(project, original_override=None, *, studio=False, folder=None):
+    from . import practice_history
     from .recordings import RecordingProject
     from .playback import Playback
     from audio.engine import available
@@ -285,6 +286,9 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
         ("/recording.js", "recording.js", "text/javascript; charset=utf-8"),
         ("/audio-controls.js", "audio-controls.js", "text/javascript; charset=utf-8"),
         ("/score-format.js", "score-format.js", "text/javascript; charset=utf-8"),
+        ("/practice-session.js", "practice-session.js", "text/javascript; charset=utf-8"),
+        ("/practice-history.js", "practice-history.js", "text/javascript; charset=utf-8"),
+        ("/practice-lane.js", "practice-lane.js", "text/javascript; charset=utf-8"),
         ("/practice-rules.js", "practice-rules.js", "text/javascript; charset=utf-8"),
         ("/template-store.js", "template-store.js", "text/javascript; charset=utf-8"),
         ("/review-geometry.js", "review-geometry.js", "text/javascript; charset=utf-8"),
@@ -345,12 +349,15 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
             if self.path in static:
                 body, mime = static[self.path]
                 return self.reply(200, mime, body)
-            if self.path in ("/soundtrack", "/original", "/soundtrack-50", "/soundtrack-75"):
+            if self.path in ("/soundtrack", "/original") or self.path.startswith("/soundtrack-"):
                 try:
                     if self.path.startswith("/soundtrack-"):
                         if not target:
                             raise ValueError("找不到伴奏。")
-                        speed = int(self.path.split("-")[-1]) / 100
+                        percent = self.path[len("/soundtrack-"):]
+                        if not percent.isdecimal() or len(percent) != 2:
+                            raise ValueError("无效的练习速度")
+                        speed = int(percent) / 100
                         return self.reply(200, "audio/wav", practice_backing(target, speed))
                     tracks, _, _, _ = review_audio()
                     return self.reply(200, "audio/wav", tracks[self.path])
@@ -393,6 +400,19 @@ def build_handler(project, original_override=None, *, studio=False, folder=None)
             self.send_error(404)
 
         def do_POST(self):
+            if self.path == "/practice-history":
+                if not self.authorized("X-Review-Key", token):
+                    return
+                try:
+                    limit = 32_000_000 + int((2*initial["duration"]+5)*192000*4)
+                    body = self.read_body(limit, "练习历史")
+                    req, raw = practice_history.unpack(body, self.headers.get("X-Metadata-Length"))
+                    result = practice_history.request(doc, recordings, fingerprint(doc), initial["duration"], req, raw)
+                    if isinstance(result, bytes):
+                        return self.reply(200, "audio/wav", result)
+                    return self.send_json(200, result)
+                except API_ERRORS as exc:
+                    return self.send_json(400, {"error": str(exc)})
             if self.path in ("/recordings", "/engine"):
                 if not self.authorized("X-Review-Key", token):
                     return

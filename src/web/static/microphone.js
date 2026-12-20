@@ -180,6 +180,7 @@ function beginRecording(run, context, microphone) {
     if (time >= -.24*run.speed && time <= run.deadline) {
       const frame = {time, pitch, level, length:samples.length/rate*run.speed};
       frames.push(frame);
+      run.journal.emit(time, {kind:"pitch",pitch,level,length:frame.length});
       if (el('micOctave').value === 'auto') {
         run.capture.offset = choosePitchOffset(run.notes,[frame],run.offset,octaveState);
       }
@@ -244,45 +245,6 @@ function gradeRecording(notes, frames, speed, offset = 0) {
   return {results, hits, offset, total:Math.round(points/notes.length)};
 }
 
-function drawRecording(context, width, height, notes, time, frames, beat, offset) {
-  const line = width*.24;
-  const scale = width / Math.max(3.5, Math.min(7,beat*8));
-  const x = t => line + (t-time)*scale;
-  const top = height*.26, bottom = height*.59;
-  context.fillStyle = '#203c46';
-  context.fillRect(0,top,width,bottom-top);
-  context.font = '14px sans-serif';
-  context.fillStyle = '#bfd7dd';
-  context.fillText('简谱',14,top-14);
-  context.fillText('吹奏',14,bottom+38);
-  context.textAlign = 'center';
-  let target;
-  for (const note of notes) {
-    const left = x(note.start), right = x(note.end);
-    if (right < 0 || left > width) continue;
-    const active = note.start <= time && time < note.end;
-    if (active) target = note;
-    context.fillStyle = active ? '#ffdc82' : note.end <= time ? '#72bba9' : '#d8edf1';
-    context.fillRect(left+1,top+8,Math.max(2,right-left-3),bottom-top-16);
-    context.fillStyle = '#142e36';
-    context.font = 'bold 30px sans-serif';
-    context.fillText(note.label,(left+right)/2,(top+bottom)/2+10,Math.max(8,right-left-6));
-  }
-  el('targetPitch').textContent = target ? pitchText(target.written_pitch+offset) : '—';
-  el('octaveStatus').textContent = octaveName(offset);
-  let index = 0;
-  for (const frame of frames) {
-    if (frame.pitch == null || x(frame.time) < -10 || x(frame.time) > width) continue;
-    while (index < notes.length && notes[index].end <= frame.time) index++;
-    const note = notes[index];
-    const match = frame.match ?? (note && frame.time >= note.start && Math.abs(frame.pitch-note.written_pitch-offset) <= .65);
-    context.fillStyle = match ? '#70dfbd' : '#ffad79';
-    context.fillRect(x(frame.time),bottom+52,Math.ceil(frame.length*scale)+1,20);
-  }
-  context.fillStyle = '#ffd370';
-  context.fillRect(line-1,top-22,2,bottom-top+110);
-}
-
 // 已由本机声卡按帧采集。音频与音高帧使用相同的倒数和延迟补偿，只补偿一次。
 function beginNativePractice(run, rate) {
   const state = {index:0,votes:[0,0,0]};
@@ -300,6 +262,7 @@ function beginNativePractice(run, rate) {
       if (time<-.24*run.speed || time>run.deadline) continue;
       const frame = {time,pitch,level,length:512/rate*run.speed};
       capture.frames.push(frame);
+      run.journal.emit(time, {kind:"pitch",pitch,level,length:frame.length});
       if (el('micOctave').value==='auto')
         capture.offset = choosePitchOffset(run.notes,[frame],run.offset,state);
     }
